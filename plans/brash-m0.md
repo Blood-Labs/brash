@@ -56,7 +56,7 @@ All cards run serially in the same directory on the same branch. Only listed fil
 
 ### 3. Measure startup and terminal events
 
-- [ ] Depends on 2. Own `bench/ptybench/{package.blood,main.blood,main_tests.blood}` and add the member to `workspace.blood`.
+- [x] Depends on 2. Own `bench/ptybench/{package.blood,main.blood,main_tests.blood}` and add the member to `workspace.blood`.
 - RED — test split prompt markers, startup noise before a prompt, echo before repaint, missing markers, early EOF and timeout before adding the reader. Expect failure on missing reader.
 - Implement `ptybench.main` with `pkg/pty`. CLI `build/ptybench --runs N` requires a positive count. Use an 80×24 PTY and a monotonic clock. Run fish interactive with and without config in isolated sessions with history writes disabled. Mark prompt boundaries with a unique sentinel via fish’s startup command. Preserve the configured prompt workload. Never log prompt contents.
 - Measure spawn to first byte separately from spawn to completed prompt. After readiness, send the first character of `true`, wait for the editor repaint, finish the command, then time Enter to the next prompt. Exclude terminal echo. Use a five-second deadline per event. Always reap the child. Fail nonzero on a missing expected event. Never invent interactive data for the Brash probe or dash.
@@ -97,6 +97,14 @@ All cards run serially in the same directory on the same branch. Only listed fil
 - Correction: plain `blood test` first failed on `terminal.exit_ir_audit`, which audits `std/rt/term_exit/*.blood` relative to the repo root. Orchestrator tested two fixes in disposable copies: vendoring `std/rt/term_exit` gave `999/999 passed`; deleting the audit test gave 995 but diverged from the pin. Chose the faithful vendoring; `scripts/vendor-blood-pkgs` now extracts `pkg/…` plus `std/rt/term_exit`, 194 files, `--check` 0. Orchestrator diff: `std/rt/term_exit` and `pkg` bytes identical to `git archive edaac491`.
 - Paths: `workspace.blood` (+4), `package.blood` (+11), `app/main.blood` (+44), `app/main_tests.blood` (+45); then `scripts/vendor-blood-pkgs` (+77/−30) and ten `std/rt/term_exit/*.blood` files (+8,346). Nothing outside owned paths; no amend, no push.
 - Decisions and risks: root package is workspace member `"."` with `src: "app"` because `app/` has no `package.blood` and card 2 did not own one; entry `brash.main` forwards to `app.main`. Vendored runtime tests under `std/rt/term_exit` are not workspace members, so `blood test` covers 999 tests and not their extra six files — same treatment as other vendored tests.
+
+### Card 3 — measure startup and terminal events — PASS, commit `5b0d724` (reviewed 2026-12-25 13:15)
+
+- RED: tests written before the reader — `blood test -k ptybench` failed with `unbound_name: Observed`, `classify_startup`, `classify_repaint`, `startup_failure`, `repaint_failure`, `parse_runs`, exit 2.
+- GREEN (orchestrator rerun): `blood check` 0; `BLOOD_NO_VERDICT_CACHE=1 blood test` `picked=1006 executed=1006 passed=1006 failed=0` (999 audited + 7 ptybench) exit 0; `blood build ptybench.main -o build/ptybench` 0; `build/ptybench --runs 2` exit 0 with four integer-nanosecond JSON rows, two `fish-bare` and two `fish-config`, progress only on stderr. Negatives `--runs 0`, `--runs -1`, `--runs x`, no args → exit 2, empty stdout, usage on stderr.
+- Evidence sample (orchestrator run): `fish-bare` first byte/prompt `13,626,217`/`13,626,217` ns and `12,320,516`/`12,320,516` ns; `fish-config` first byte/prompt `301,543,967`/`362,043,956` ns and `390,822,300`/`436,511,760` ns; repaint `168,816`, `130,233`, `755,382`, `402,412` ns; enter `3,674,607`, `3,559,392`, `13,385,657`, `17,047,540` ns. Configured fish is markedly slower to a prompt than `--no-config`, which card 4 must document separately.
+- Paths: `bench/ptybench/package.blood` (+10), `main.blood` (+323), `main_tests.blood` (+103), `workspace.blood` (+1/−1). Nothing outside owned paths; no amend, no push. `build/` ignored, repo-local fish state absent.
+- Decisions and risks: `bench/ptybench/package.blood` declares `deps: [Dep { name: "pty", allow_ffi: true }]` and `ffi: Ffi { symbols: ["blood_pty_*"] }`; without it the compiler rejects `provide { std.os.Libc }`. Session isolation uses per-run `XDG_DATA_HOME`, `XDG_STATE_HOME` and `TMPDIR` under `/tmp/opencode/ptybench-<salt>` and leaves small scratch dirs behind. The prompt sentinel wraps the configured `fish_prompt` via `functions -c` so configured prompt work stays in the measurement. Runtime loops mirror the tested pure classifiers rather than calling them (incremental deadlines); one unused private constant `ROWS_PER_RUN` remains, left for the next card to remove. No prompt contents are logged; stdout carries JSON only.
 
 
 
