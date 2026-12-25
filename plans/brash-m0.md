@@ -41,7 +41,7 @@ All cards run serially in the same directory on the same branch. Only listed fil
 
 ### 1. Vendor the pinned packages
 
-- [ ] Own `.gitignore`, `scripts/vendor-blood-pkgs` and generated `pkg/`. Ignore `.blood/`, local build outputs, `/brash`, `.harness/` and Python caches. Keep source and sanitized baselines visible.
+- [x] Own `.gitignore`, `scripts/vendor-blood-pkgs` and generated `pkg/`. Ignore `.blood/`, local build outputs, `/brash`, `.harness/` and Python caches. Keep source and sanitized baselines visible.
 - RED — require `scripts/vendor-blood-pkgs --check` to verify the pin and every extracted byte. Observe the missing script or missing tree first.
 - Implement `scripts/vendor-blood-pkgs [--check] [--source DIR]`. Default to the preflight clone. Archive only `pkg/{ansi,fuzzy,terminal,pty,trie,toml,config,ui/tokens,ui/doc,tui}` and applicable licenses from the pinned object. Preserve nested paths. Record the full hash in `pkg/.version`.
 - Compare a fresh temporary extraction with the destination. Install only into an absent destination, accept identical contents and refuse differences without overwriting. Check mode never installs. Test a changed byte in a disposable copy.
@@ -80,6 +80,17 @@ All cards run serially in the same directory on the same branch. Only listed fil
 - [ ] Report passed, failed and unverified checks separately. Stop before M1. If blocked, preserve the failing evidence and report one recovery action. Never reset, clean, overwrite existing work or remove Git metadata. Roll back accepted changes only by reverting the specific local milestone commit after review.
 
 ## Progress and review evidence
+
+### Card 1 — vendor the pinned packages — PASS, commit `057a9d2` (reviewed 2026-12-25 12:44)
+
+- RED: `scripts/vendor-blood-pkgs --check` → `No such file or directory`, exit 127. Second RED after the script existed, before install: `error: pkg/ is missing; run scripts/vendor-blood-pkgs to install edaac491…`, exit 3.
+- GREEN: `scripts/vendor-blood-pkgs` → `installed 184 files from edaac491…`, exit 0; rerun → `byte for byte (184 files)`, exit 0; `scripts/vendor-blood-pkgs --check` → exit 0. Independent orchestrator rerun: check exit 0, install exit 0, clean tree apart from pre-existing untracked dirs.
+- Negative: disposable copy with one changed byte → `error: pkg/ does not match edaac491…; nothing was modified`, exit 1; non-check install on the same copy refused, exit 1, bytes unchanged. Orchestrator archive diff: package bytes identical to `git archive edaac491`; only intended additions `pkg/.version`, `pkg/LICENSE`, `pkg/THIRD-PARTY-NOTICES.md`.
+- Paths: `.gitignore` (+13), `scripts/vendor-blood-pkgs` (+184, mode 100755), `pkg/` (184 files, +111,802). Nothing outside owned paths; no amend, no push, no remote.
+- Notes and risks: `UNICODE-LICENSE.txt` deliberately not vendored — outside MIT/Apache-2.0/BSD and no vendored package uses its tables. Re-vendoring into a differing `pkg/` is refused by design; remove `pkg/` first. `bbench` absent still affects card 4 only.
+- Unrelated observation: `/home/kevin/coding/bitty` gained commits and `.blood/`/`target/` at 12:34–12:40 from another session, outside this run's scope; card 1 changed no bitty file.
+
+
 
 Planning inspection on 2026-12-25 confirmed no Git repository, five fixtures, the local Blood 0.0.22 binary and the exact vendor HEAD. The previous probe’s timings are historical. No M0 checks have run. The master plan’s missing Claude capture note is stale. The truncation fixture exists.
 
