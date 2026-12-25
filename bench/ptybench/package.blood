@@ -1,0 +1,10 @@
+/// `ptybench`: measure fish startup and interactive latency over an 80x24 PTY.
+/// One JSON sample per line on stdout; progress and errors on stderr.
+Package {
+    name: "ptybench"
+    src: "."
+    entry: "ptybench.main"
+    deps: [Dep { name: "pty", allow_ffi: true }]
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["blood_pty_*"] }
+}

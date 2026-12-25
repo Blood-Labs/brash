@@ -1,0 +1,103 @@
+/// Tty-free reader tests: chunk/state classification, event failures, and CLI
+/// validation. No PTY, process or environment is touched here.
+namespace ptybench
+
+test "prompt sentinel split across chunks completes on the later chunk" {
+    let sentinel: str = "__SENTINEL__"
+    let chunks: Vec<Observed> = [
+        Observed { at_ns: 10u64, text: "banner output\n", eof: false },
+        Observed { at_ns: 20u64, text: "__SEN", eof: false },
+        Observed { at_ns: 30u64, text: "TINEL__", eof: false },
+    ]
+    let startup: Startup = classify_startup(chunks, sentinel)
+    assert startup.prompt_ns == Option<u64>.Some(30u64)
+    assert startup.first_byte_ns == Option<u64>.Some(10u64)
+    assert startup_failure(startup, false) is .None
+}
+
+test "startup noise before the sentinel never counts as the first prompt" {
+    let sentinel: str = "__SENTINEL__"
+    let chunks: Vec<Observed> = [
+        Observed { at_ns: 100u64, text: "fish: warning noise", eof: false },
+        Observed { at_ns: 200u64, text: "\n> ", eof: false },
+        Observed { at_ns: 300u64, text: "__SENTINEL__", eof: false },
+    ]
+    let startup: Startup = classify_startup(chunks, sentinel)
+    assert startup.first_byte_ns == Option<u64>.Some(100u64)
+    assert startup.prompt_ns == Option<u64>.Some(300u64)
+}
+
+test "echo of the sent byte before the repaint is excluded from repaint timing" {
+    let echo_first: Repaint = classify_repaint(
+        [
+            Observed { at_ns: 100u64, text: "t", eof: false },
+            Observed { at_ns: 200u64, text: "\x1b[K", eof: false },
+        ],
+        "t",
+    )
+    assert echo_first.repaint_ns == Option<u64>.Some(200u64)
+
+    let combined: Repaint = classify_repaint(
+        [Observed { at_ns: 100u64, text: "t\x1b[K", eof: false }],
+        "t",
+    )
+    assert combined.repaint_ns == Option<u64>.Some(100u64)
+
+    let no_echo: Repaint = classify_repaint(
+        [Observed { at_ns: 400u64, text: "\x1b[K", eof: false }],
+        "t",
+    )
+    assert no_echo.repaint_ns == Option<u64>.Some(400u64)
+}
+
+test "missing sentinel is a missing-prompt failure" {
+    let sentinel: str = "__SENTINEL__"
+    let chunks: Vec<Observed> = [Observed { at_ns: 50u64, text: "banner only", eof: false }]
+    let startup: Startup = classify_startup(chunks, sentinel)
+    assert startup.prompt_ns is .None
+    assert startup_failure(startup, false) is .Some(.MissingPrompt)
+}
+
+test "early EOF before the prompt is an early-eof failure, not success" {
+    let sentinel: str = "__SENTINEL__"
+    let chunks: Vec<Observed> = [
+        Observed { at_ns: 50u64, text: "banner only", eof: false },
+        Observed { at_ns: 60u64, text: "", eof: true },
+    ]
+    let startup: Startup = classify_startup(chunks, sentinel)
+    assert startup.prompt_ns is .None
+    assert startup.eof
+    assert startup_failure(startup, true) is .Some(.EarlyEof)
+
+    let repaint: Repaint = classify_repaint(
+        [Observed { at_ns: 10u64, text: "", eof: true }],
+        "t",
+    )
+    assert repaint.repaint_ns is .None && repaint.eof
+    assert repaint_failure(repaint, true) is .Some(.EarlyEof)
+}
+
+test "per-event deadline expiry is a timeout failure" {
+    let sentinel: str = "__SENTINEL__"
+    let chunks: Vec<Observed> = [Observed { at_ns: 50u64, text: "banner only", eof: false }]
+    let startup: Startup = classify_startup(chunks, sentinel)
+    assert startup_failure(startup, true) is .Some(.TimedOut)
+
+    let repaint: Repaint = classify_repaint(
+        [Observed { at_ns: 10u64, text: "t", eof: false }],
+        "t",
+    )
+    assert repaint_failure(repaint, true) is .Some(.TimedOut)
+}
+
+test "runs validation accepts only a positive integer" {
+    assert parse_runs(["--runs", "2"]) == Option<u64>.Some(2u64)
+    assert parse_runs(["--runs", "1"]) == Option<u64>.Some(1u64)
+    assert parse_runs(["--runs", "0"]) is .None
+    assert parse_runs(["--runs", "-1"]) is .None
+    assert parse_runs(["--runs", "x"]) is .None
+    assert parse_runs([]) is .None
+    assert parse_runs(["--runs"]) is .None
+    assert parse_runs(["2"]) is .None
+    assert parse_runs(["--runs", "2", "3"]) is .None
+}
