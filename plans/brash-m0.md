@@ -49,7 +49,7 @@ All cards run serially in the same directory on the same branch. Only listed fil
 
 ### 2. Build the shell probe
 
-- [ ] Depends on 1. Own `workspace.blood`, `package.blood`, `app/main.blood` and `app/main_tests.blood`.
+- [x] Depends on 1. Own `workspace.blood`, `package.blood`, `app/main.blood` and `app/main_tests.blood`.
 - Pin toolchain 0.0.22, include all ten packages, set root package name `brash`, source `app`, entry `brash.main`. Follow master plan §4 for capabilities and the three job-control FFI symbols. Keep the executable free of job-control calls.
 - RED — write tests for argument dispatch first. Confirm missing dispatch fails. Support only `-c exit` with silent success and `--version` with a line beginning `brash`. Unknown commands fail without executing input. No startup config or shell delegation.
 - GREEN — `blood check && blood test && blood build brash.main -o ./brash && ./brash -c exit` exits 0, tests actually run and the probe emits zero bytes. Check `./brash -c false` fails. Commit `feat: add minimal Brash startup probe`.
@@ -87,8 +87,16 @@ All cards run serially in the same directory on the same branch. Only listed fil
 - GREEN: `scripts/vendor-blood-pkgs` → `installed 184 files from edaac491…`, exit 0; rerun → `byte for byte (184 files)`, exit 0; `scripts/vendor-blood-pkgs --check` → exit 0. Independent orchestrator rerun: check exit 0, install exit 0, clean tree apart from pre-existing untracked dirs.
 - Negative: disposable copy with one changed byte → `error: pkg/ does not match edaac491…; nothing was modified`, exit 1; non-check install on the same copy refused, exit 1, bytes unchanged. Orchestrator archive diff: package bytes identical to `git archive edaac491`; only intended additions `pkg/.version`, `pkg/LICENSE`, `pkg/THIRD-PARTY-NOTICES.md`.
 - Paths: `.gitignore` (+13), `scripts/vendor-blood-pkgs` (+184, mode 100755), `pkg/` (184 files, +111,802). Nothing outside owned paths; no amend, no push, no remote.
-- Notes and risks: `UNICODE-LICENSE.txt` deliberately not vendored — outside MIT/Apache-2.0/BSD and no vendored package uses its tables. Re-vendoring into a differing `pkg/` is refused by design; remove `pkg/` first. `bbench` absent still affects card 4 only.
+- Notes and risks: `UNICODE-LICENSE.txt` deliberately not vendored — outside MIT/Apache-2.0/BSD and no vendored package uses its tables. Re-vendoring into a differing `pkg/` is refused by design; remove `pkg/` first. `bbench` absent still affects card 4 only. Later correction (card 2) extended the same vendor unit to `std/rt/term_exit`; final count 194 files.
 - Unrelated observation: `/home/kevin/coding/bitty` gained commits and `.blood/`/`target/` at 12:34–12:40 from another session, outside this run's scope; card 1 changed no bitty file.
+
+### Card 2 — build the shell probe — PASS, commits `3528bfa` then `fd6071c` (reviewed 2026-12-25 13:06)
+
+- RED: `blood test` refused on the missing root manifest before any fix — `refused request: manifest missing: …/app/package.blood`, exit 2. After the root member existed and tests were written, `blood test -k dispatch` failed on eight `unbound_name: dispatch` errors, exit 2.
+- GREEN after the correction: `blood check` 0; `BLOOD_NO_VERDICT_CACHE=1 blood test` `picked=999 executed=999 passed=999 failed=0` exit 0; `blood build brash.main -o ./brash` 0; chained `blood check && blood test && blood build brash.main -o ./brash && ./brash -c exit` exit 0 (orchestrator rerun, `executed=460 cached=539`). Probe behavior verified: `-c exit` 0 with 0 bytes, `--version` one line `brash m0`, and `-c false`, `-c 'echo pwned'`, `-c 'touch /tmp/…'`, `--bogus`, bare `-c`, no args, `-c exit extra` all nonzero with 0 bytes; marker file absent.
+- Correction: plain `blood test` first failed on `terminal.exit_ir_audit`, which audits `std/rt/term_exit/*.blood` relative to the repo root. Orchestrator tested two fixes in disposable copies: vendoring `std/rt/term_exit` gave `999/999 passed`; deleting the audit test gave 995 but diverged from the pin. Chose the faithful vendoring; `scripts/vendor-blood-pkgs` now extracts `pkg/…` plus `std/rt/term_exit`, 194 files, `--check` 0. Orchestrator diff: `std/rt/term_exit` and `pkg` bytes identical to `git archive edaac491`.
+- Paths: `workspace.blood` (+4), `package.blood` (+11), `app/main.blood` (+44), `app/main_tests.blood` (+45); then `scripts/vendor-blood-pkgs` (+77/−30) and ten `std/rt/term_exit/*.blood` files (+8,346). Nothing outside owned paths; no amend, no push.
+- Decisions and risks: root package is workspace member `"."` with `src: "app"` because `app/` has no `package.blood` and card 2 did not own one; entry `brash.main` forwards to `app.main`. Vendored runtime tests under `std/rt/term_exit` are not workspace members, so `blood test` covers 999 tests and not their extra six files — same treatment as other vendored tests.
 
 
 
