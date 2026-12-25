@@ -19,9 +19,9 @@ For each card, send its name, permitted paths and previous check result. Review 
 
 - [x] Planning only. No agents launched, Git initialization, code or benchmark runs. This file is the only requested change.
 - [x] User approved local M0 for later execution. The gray `Bl` badge and dark-red block carry no meaning. No prompt work in M0.
-- [ ] **On execution only**, confirm the directory and read `.harness/brash-shell/{task,progress,checks,handoff}.md`. The earlier approval question is resolved. Preserve `.harness/`, `tools/`, `fixtures/`, `scripts/capture-tui` and existing docs. Never stage raw captures, local history, config or scratch files.
-- [ ] Check `git status --short` before writes. If still outside Git, initialize locally with `git init -b main` here and repeat status. If a parent repo owns this directory, stop. Keep one checkout. Commit only this plan first with `docs(plan): add brash M0`. No remote, push, deploy, sudo, shell switch or changes to bitty.
-- [ ] Put `$HOME/.blood/bin` on PATH. Require Blood 0.0.22, fish 3.7, dash, Python 3, Git and a working C compiler. Verify the local clone at `/tmp/opencode/blood` contains commit `edaac4917b4f33f7f2b53953348788b79a9b4ba4`. Use that object, never the release tag. If missing, request a local source path. No downloads.
+- [x] **On execution only**, confirm the directory and read `.harness/brash-shell/{task,progress,checks,handoff}.md`. The earlier approval question is resolved. Preserve `.harness/`, `tools/`, `fixtures/`, `scripts/capture-tui` and existing docs. Never stage raw captures, local history, config or scratch files.
+- [x] Check `git status --short` before writes. If still outside Git, initialize locally with `git init -b main` here and repeat status. If a parent repo owns this directory, stop. Keep one checkout. Commit only this plan first with `docs(plan): add brash M0`. No remote, push, deploy, sudo, shell switch or changes to bitty.
+- [x] Put `$HOME/.blood/bin` on PATH. Require Blood 0.0.22, fish 3.7, dash, Python 3, Git and a working C compiler. Verify the local clone at `/tmp/opencode/blood` contains commit `edaac4917b4f33f7f2b53953348788b79a9b4ba4`. Use that object, never the release tag. If missing, request a local source path. No downloads.
 
 M0 ends with a buildable probe, an executable gate, baseline JSON and three docs. No parser, editor, import, paste implementation, default-shell change or G1–G6 verdict. Keep fish a black-box reference. Use only MIT, Apache-2.0 or BSD code with notices.
 
@@ -82,5 +82,7 @@ All cards run serially in the same directory on the same branch. Only listed fil
 ## Progress and review evidence
 
 Planning inspection on 2026-12-25 confirmed no Git repository, five fixtures, the local Blood 0.0.22 binary and the exact vendor HEAD. The previous probe’s timings are historical. No M0 checks have run. The master plan’s missing Claude capture note is stale. The truncation fixture exists.
+
+Preflight on 2026-12-25 by the orchestrator: `.harness/brash-shell/*.md` read; directory confirmed with no parent repo; `git init -b main` run locally; `docs(plan): add brash M0` committed as `b968b15` with `plans/brash-m0.md` only. Toolchain observed: `blood 0.0.22 (#22a8a91f)`, `fish 3.7.0`, `dash` ok, `Python 3.12.3`, `git 2.43.0`, `cc 13.3.0`; `/tmp/opencode/blood` HEAD and object `edaac4917b4f33f7f2b53953348788b79a9b4ba4` both verified. `bbench` is not installed; card 4 will build it from the pinned workspace. No remote configured, nothing pushed.
 
 For each card append the observed RED result, GREEN command and exit status, independent rerun, changed paths, review decision and remaining risks here. Keep the existing research handoff intact.
