@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Vendor the pinned Blood packages this repository builds against.
+#
+# The packages come from one exact commit object (never a release tag) of the
+# local Blood clone. Extraction happens in a throwaway directory, then the
+# result is compared byte for byte with pkg/. An absent destination is
+# installed; an identical destination is accepted; a different destination is
+# refused without touching anything.
+#
+# Usage:
+#   scripts/vendor-blood-pkgs [--check] [--source DIR]
+#   scripts/vendor-blood-pkgs --help
+#
+#   --check       Verify the pin and every byte under pkg/, never install.
+#   --source DIR  Local Blood clone to read from (default: /tmp/opencode/blood).
+#
+# Exits 0 on success/identical content, 1 on pin or content mismatch, 2 on
+# usage errors, 3 when the destination tree is missing.
+set -euo pipefail
+
+readonly PIN=edaac4917b4f33f7f2b53953348788b79a9b4ba4
+readonly DEFAULT_SOURCE=/tmp/opencode/blood
+readonly VERSION_FILE=.version
+readonly PACKAGES=(
+  pkg/ansi
+  pkg/fuzzy
+  pkg/terminal
+  pkg/pty
+  pkg/trie
+  pkg/toml
+  pkg/config
+  pkg/ui/tokens
+  pkg/ui/doc
+  pkg/tui
+)
+# LICENSE is MIT. THIRD-PARTY-NOTICES.md carries the Apache-2.0 notice for the
+# derived octant table in pkg/terminal/subcell.blood, which ships in this tree.
+# UNICODE-LICENSE.txt is not applicable: no vendored package here uses Unicode
+# data tables, and its license is outside the MIT/Apache-2.0/BSD set.
+readonly LICENSE_FILES=(LICENSE THIRD-PARTY-NOTICES.md)
+
+usage() {
+  cat <<'EOF'
+Vendor the pinned Blood packages into pkg/.
+
+Usage:
+  scripts/vendor-blood-pkgs [--check] [--source DIR]
+
+Options:
+  --check        Verify the pin and every extracted byte; never install or modify pkg/.
+  --source DIR   Local Blood clone to read from (default: /tmp/opencode/blood).
+  -h, --help     Show this help.
+
+Behavior:
+  Missing pkg/      Extract and install the pinned tree.
+  Identical pkg/    Report a match and leave the tree alone.
+  Different pkg/    Refuse and exit nonzero without overwriting anything.
+  --check           The same comparison, but never install; a missing pkg/ fails.
+
+The full pinned commit hash is written to pkg/.version.
+EOF
+}
+
+die() {
+  local code=$1
+  shift
+  printf 'error: %s\n' "$*" >&2
+  exit "$code"
+}
+
+note() {
+  printf '%s\n' "$*" >&2
+}
+
+check=0
+source_dir=$DEFAULT_SOURCE
+while (($# > 0)); do
+  case $1 in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --check)
+      check=1
+      shift
+      ;;
+    --source)
+      (($# >= 2)) || die 2 "--source requires a directory argument"
+      source_dir=$2
+      shift 2
+      ;;
+    --source=*)
+      source_dir=${1#--source=}
+      ((${#source_dir} > 0)) || die 2 "--source requires a directory argument"
+      shift
+      ;;
+    -*)
+      die 2 "unknown option: $1"
+      ;;
+    *)
+      die 2 "unexpected argument: $1"
+      ;;
+  esac
+done
+
+cd "$(dirname "$0")/.."
+
+[[ -d $source_dir ]] || die 1 "source not found: $source_dir (expected a local Blood clone)"
+git -C "$source_dir" rev-parse --git-dir >/dev/null 2>&1 ||
+  die 1 "source is not a Git repository: $source_dir"
+
+pin_type=$(git -C "$source_dir" cat-file -t "$PIN" 2>/dev/null) ||
+  die 1 "pinned commit $PIN is missing from $source_dir"
+[[ $pin_type == commit ]] || die 1 "pinned object $PIN is a $pin_type, not a commit"
+resolved=$(git -C "$source_dir" rev-parse "$PIN^{commit}")
+[[ $resolved == "$PIN" ]] || die 1 "pinned object $PIN resolved to $resolved"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp/opencode}/brash-vendor.XXXXXX")
+cleanup() {
+  [[ -n ${tmp-} && -d ${tmp-} ]] && rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+staging=$tmp/staging
+mkdir -p "$staging"
+
+note "extracting $PIN from $source_dir"
+git -C "$source_dir" archive --format=tar "$PIN" -- \
+  "${PACKAGES[@]}" "${LICENSE_FILES[@]}" |
+  tar -xf - -C "$staging" || die 1 "failed to extract $PIN"
+
+for required in "${PACKAGES[@]}"; do
+  [[ -d $staging/$required ]] || die 1 "pinned tree is missing $required"
+done
+for required in "${LICENSE_FILES[@]}"; do
+  [[ -f $staging/$required ]] || die 1 "pinned tree is missing $required"
+done
+
+# The vendored tree is self-contained under pkg/: package paths keep their
+# pkg/... nesting minus the pkg/ prefix, and license files sit at pkg/ root.
+extract_dir=$tmp/pkg
+mv "$staging/pkg" "$extract_dir"
+for license in "${LICENSE_FILES[@]}"; do
+  mv "$staging/$license" "$extract_dir/$license"
+done
+
+printf '%s\n' "$PIN" >"$extract_dir/$VERSION_FILE"
+
+# Content listing: relative path, mode and sha256 per regular file, plus link
+# targets. Both trees are rooted at pkg/, so the listing is directly comparable.
+listing() {
+  local root=$1
+  (
+    cd "$root"
+    find . -type f -o -type l | LC_ALL=C sort | while IFS= read -r path; do
+      if [[ -L $path ]]; then
+        printf 'link %s -> %s\n' "$path" "$(readlink "$path")"
+      else
+        printf 'file %s mode=%s sha256=%s\n' "$path" "$(stat -c %a "$path")" \
+          "$(sha256sum "$path" | cut -d' ' -f1)"
+      fi
+    done
+  )
+}
+
+count=$(find "$extract_dir" -type f | wc -l | tr -d ' ')
+
+if [[ ! -d pkg ]]; then
+  ((check == 1)) && die 3 "pkg/ is missing; run scripts/vendor-blood-pkgs to install $PIN"
+  mv "$extract_dir" pkg
+  note "installed $count files from $PIN into pkg/"
+  exit 0
+fi
+
+if diff -u <(listing "$extract_dir") <(listing pkg) >"$tmp/listing.diff"; then
+  note "pkg/ matches $PIN byte for byte ($count files)"
+  exit 0
+fi
+
+cat "$tmp/listing.diff" >&2
+if ((check == 1)); then
+  die 1 "pkg/ does not match $PIN; nothing was modified"
+fi
+die 1 "pkg/ differs from $PIN; refusing to overwrite (remove pkg/ to re-vendor)"

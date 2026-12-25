@@ -1,0 +1,13 @@
+# Blood toolchain cache and local build outputs
+.blood/
+build/
+
+# Built shell probe at the repository root
+/brash
+
+# Local harness state, history and raw captures
+.harness/
+
+# Python caches
+__pycache__/
+*.pyc
