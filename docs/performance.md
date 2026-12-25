@@ -10,7 +10,7 @@ win against fish. G1–G6 in the master plan remain unverified.
 | Date | 2026-12-25 (retained gate run) |
 | Host | Linux 6.8.0-155-generic, x86_64, AMD Ryzen 5 5500, 12 cores, SMT active |
 | CPU governor | `powersave` |
-| 1-minute load during run | 16.52 before, 21.98 peak/after (high; see Caveats) |
+| 1-minute load during run | 16.04 before, 16.04 peak, 15.20 after (high; see Caveats) |
 | Blood | `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` |
 | fish | `fish, version 3.7.0` |
 | dash | `/usr/bin/dash`; provenance checked with `dash -c 'echo dash-probe'` → `dash-probe` |
@@ -43,10 +43,10 @@ configured fish; only the latter is measured in the PTY section.
 
 | Group | Command | Runs | Median | p99 |
 |---|---|---:|---:|---:|
-| fish-bare | `fish --no-config -c exit` | 30 | 7.588 ms | 26.538 ms |
-| fish-config | `fish -c exit` (real config) | 30 | 757.909 ms | 1,260.230 ms |
-| brash | `./brash -c exit` | 30 | 2.201 ms | 23.474 ms |
-| dash | `dash -c exit` | 30 | 2.630 ms | 11.720 ms |
+| fish-bare | `fish --no-config -c exit` | 30 | 3.080 ms | 15.469 ms |
+| fish-config | `fish -c exit` (real config) | 30 | 308.129 ms | 736.881 ms |
+| brash | `./brash -c exit` | 30 | 0.855 ms | 2.217 ms |
+| dash | `dash -c exit` | 30 | 0.938 ms | 6.518 ms |
 
 All four groups exited 0 and were not disqualified. bbench records the run as
 `publication_tier: exploratory` (no `--max-load`, `--lock` or `--pin`).
@@ -61,23 +61,23 @@ Enter after `true` and ends at the next complete prompt sentinel.
 
 | Field | Median | p99 |
 |---|---:|---:|
-| `first_byte_ns` | 30,877.6 µs | 56,701.2 µs |
-| `prompt_ns` | 30,877.6 µs | 56,701.2 µs |
-| `repaint_ns` | 468.2 µs | 4,512.2 µs |
-| `enter_ns` | 10,640.1 µs | 19,393.3 µs |
+| `first_byte_ns` | 15,470.5 µs | 63,508.8 µs |
+| `prompt_ns` | 15,470.5 µs | 63,508.8 µs |
+| `repaint_ns` | 190.1 µs | 3,277.6 µs |
+| `enter_ns` | 4,589.4 µs | 17,609.9 µs |
 
 ### fish-config (real configuration)
 
 | Field | Median | p99 |
 |---|---:|---:|
-| `first_byte_ns` | 473,106.1 µs | 757,850.6 µs |
-| `prompt_ns` | 529,951.1 µs | 861,570.7 µs |
-| `repaint_ns` | 818.3 µs | 4,575.0 µs |
-| `enter_ns` | 9,088.4 µs | 19,126.5 µs |
+| `first_byte_ns` | 300,682.1 µs | 402,793.6 µs |
+| `prompt_ns` | 329,924.6 µs | 532,115.1 µs |
+| `repaint_ns` | 378.9 µs | 1,062.8 µs |
+| `enter_ns` | 5,221.1 µs | 7,664.7 µs |
 
-`first_byte_ns` equals `prompt_ns` in 26 of 30 fish-bare runs because the first
+`first_byte_ns` equals `prompt_ns` in all 30 fish-bare runs because the first
 read already contained the complete sentinel; that is split-chunk behavior, not
-a missing first byte.
+a missing first byte. In configured fish the two differ in every run.
 
 ## Scope and caveats
 
