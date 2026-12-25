@@ -1,0 +1,44 @@
+/// `brash` M0 entry: classify arguments, then either exit silently or print the
+/// version line. Anything unclassified exits nonzero without reading or running
+/// the argument text. There is no startup config, no `source`, and no shell.
+namespace app
+
+priv enum Mode { SilentExit, Version, Reject }
+
+/// Pure argument dispatch. Exactly `-c exit` and `--version` are accepted; every
+/// other shape is rejected, including extra arguments and bare `-c`.
+priv fn dispatch(args: Vec<str>) -> Mode {
+    if args.len() == 2 && args[0] == "-c" && args[1] == "exit" { return .SilentExit }
+    if args.len() == 1 && args[0] == "--version" { return .Version }
+    .Reject
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    match dispatch(args) {
+        .SilentExit => 0,
+        .Version => {
+            let ok: bool = try {
+                std.sys.Stdio.write_out("brash m0\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok { 0 } else { 1 }
+        },
+        .Reject => 1,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        execute(args)
+    }
+}
+
+// The workspace manifest's entry is `brash.main`; this forwards to the app entry above.
+namespace brash
+
+pub fn main() -> u8 {
+    app.main()
+}

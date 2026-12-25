@@ -1,0 +1,11 @@
+/// `brash`: the shell probe. M0 accepts only `-c exit` and `--version`; every other
+/// argument shape is rejected without executing anything.
+Package {
+    name: "brash"
+    src: "app"
+    entry: "brash.main"
+    caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["kill", "tcgetpgrp", "tcsetpgrp"]
+    }
+}

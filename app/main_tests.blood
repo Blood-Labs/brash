@@ -1,0 +1,45 @@
+/// Dispatch tests for the M0 argument surface. Pure and tty-free: `dispatch` only
+/// classifies argument vectors, so no process, environment or terminal is involved.
+namespace app
+
+test "-c exit selects the silent exit mode" {
+    let args: Vec<str> = ["-c", "exit"]
+    assert dispatch(args) is .SilentExit
+}
+
+test "--version selects the version mode" {
+    let args: Vec<str> = ["--version"]
+    assert dispatch(args) is .Version
+}
+
+test "-c false is rejected" {
+    let args: Vec<str> = ["-c", "false"]
+    assert dispatch(args) is .Reject
+}
+
+test "-c with arbitrary input is rejected without executing it" {
+    let args: Vec<str> = ["-c", "echo pwned"]
+    assert dispatch(args) is .Reject
+}
+
+test "--bogus is rejected" {
+    let args: Vec<str> = ["--bogus"]
+    assert dispatch(args) is .Reject
+}
+
+test "no arguments is rejected" {
+    let args: Vec<str> = []
+    assert dispatch(args) is .Reject
+}
+
+test "-c without a value is rejected" {
+    let args: Vec<str> = ["-c"]
+    assert dispatch(args) is .Reject
+}
+
+test "extra arguments are rejected" {
+    let with_extra: Vec<str> = ["-c", "exit", "x"]
+    assert dispatch(with_extra) is .Reject
+    let version_extra: Vec<str> = ["--version", "x"]
+    assert dispatch(version_extra) is .Reject
+}
