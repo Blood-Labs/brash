@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Vendor the pinned Blood packages this repository builds against.
+# Vendor the pinned Blood sources this repository builds against.
 #
-# The packages come from one exact commit object (never a release tag) of the
+# The sources come from one exact commit object (never a release tag) of the
 # local Blood clone. Extraction happens in a throwaway directory, then the
-# result is compared byte for byte with pkg/. An absent destination is
-# installed; an identical destination is accepted; a different destination is
-# refused without touching anything.
+# result is compared byte for byte with the destinations. Absent destinations
+# are installed; identical destinations are accepted; different destinations
+# are refused without touching anything.
 #
 # Usage:
 #   scripts/vendor-blood-pkgs [--check] [--source DIR]
 #   scripts/vendor-blood-pkgs --help
 #
-#   --check       Verify the pin and every byte under pkg/, never install.
+#   --check       Verify the pin and every extracted byte, never install.
 #   --source DIR  Local Blood clone to read from (default: /tmp/opencode/blood).
 #
 # Exits 0 on success/identical content, 1 on pin or content mismatch, 2 on
-# usage errors, 3 when the destination tree is missing.
+# usage errors, 3 when a destination tree is missing.
 set -euo pipefail
 
 readonly PIN=edaac4917b4f33f7f2b53953348788b79a9b4ba4
@@ -33,6 +33,10 @@ readonly PACKAGES=(
   pkg/ui/doc
   pkg/tui
 )
+# `pkg/terminal/exit_ir_audit_tests.blood` reads this runtime tree from the
+# repository root, so the audit is only truthful when the sources are vendored
+# byte-faithfully beside pkg/.
+readonly RUNTIME=std/rt/term_exit
 # LICENSE is MIT. THIRD-PARTY-NOTICES.md carries the Apache-2.0 notice for the
 # derived octant table in pkg/terminal/subcell.blood, which ships in this tree.
 # UNICODE-LICENSE.txt is not applicable: no vendored package here uses Unicode
@@ -41,21 +45,21 @@ readonly LICENSE_FILES=(LICENSE THIRD-PARTY-NOTICES.md)
 
 usage() {
   cat <<'EOF'
-Vendor the pinned Blood packages into pkg/.
+Vendor the pinned Blood sources into pkg/ and std/rt/term_exit/.
 
 Usage:
   scripts/vendor-blood-pkgs [--check] [--source DIR]
 
 Options:
-  --check        Verify the pin and every extracted byte; never install or modify pkg/.
+  --check        Verify the pin and every extracted byte; never install or modify anything.
   --source DIR   Local Blood clone to read from (default: /tmp/opencode/blood).
   -h, --help     Show this help.
 
 Behavior:
-  Missing pkg/      Extract and install the pinned tree.
-  Identical pkg/    Report a match and leave the tree alone.
-  Different pkg/    Refuse and exit nonzero without overwriting anything.
-  --check           The same comparison, but never install; a missing pkg/ fails.
+  Missing both      Extract and install the pinned trees.
+  Identical both    Report a match and leave the trees alone.
+  Different either  Refuse and exit nonzero without overwriting anything.
+  --check           The same comparison, but never install; missing trees fail.
 
 The full pinned commit hash is written to pkg/.version.
 EOF
@@ -126,7 +130,7 @@ mkdir -p "$staging"
 
 note "extracting $PIN from $source_dir"
 git -C "$source_dir" archive --format=tar "$PIN" -- \
-  "${PACKAGES[@]}" "${LICENSE_FILES[@]}" |
+  "${PACKAGES[@]}" "${LICENSE_FILES[@]}" "$RUNTIME" |
   tar -xf - -C "$staging" || die 1 "failed to extract $PIN"
 
 for required in "${PACKAGES[@]}"; do
@@ -135,19 +139,24 @@ done
 for required in "${LICENSE_FILES[@]}"; do
   [[ -f $staging/$required ]] || die 1 "pinned tree is missing $required"
 done
+[[ -d $staging/$RUNTIME ]] || die 1 "pinned tree is missing $RUNTIME"
 
-# The vendored tree is self-contained under pkg/: package paths keep their
+# The package tree is self-contained under pkg/: package paths keep their
 # pkg/... nesting minus the pkg/ prefix, and license files sit at pkg/ root.
-extract_dir=$tmp/pkg
-mv "$staging/pkg" "$extract_dir"
+# The runtime tree keeps its repository-relative path beside pkg/.
+expected_pkg=$tmp/pkg
+mv "$staging/pkg" "$expected_pkg"
 for license in "${LICENSE_FILES[@]}"; do
-  mv "$staging/$license" "$extract_dir/$license"
+  mv "$staging/$license" "$expected_pkg/$license"
 done
 
-printf '%s\n' "$PIN" >"$extract_dir/$VERSION_FILE"
+printf '%s\n' "$PIN" >"$expected_pkg/$VERSION_FILE"
+
+expected_runtime=$staging/$RUNTIME
 
 # Content listing: relative path, mode and sha256 per regular file, plus link
-# targets. Both trees are rooted at pkg/, so the listing is directly comparable.
+# targets. Each expected tree is compared against a destination rooted at the
+# same depth, so the listings are directly comparable.
 listing() {
   local root=$1
   (
@@ -163,22 +172,30 @@ listing() {
   )
 }
 
-count=$(find "$extract_dir" -type f | wc -l | tr -d ' ')
+count=$(find "$expected_pkg" "$expected_runtime" -type f | wc -l | tr -d ' ')
 
-if [[ ! -d pkg ]]; then
-  ((check == 1)) && die 3 "pkg/ is missing; run scripts/vendor-blood-pkgs to install $PIN"
-  mv "$extract_dir" pkg
-  note "installed $count files from $PIN into pkg/"
+if [[ ! -d pkg && ! -d $RUNTIME ]]; then
+  ((check == 1)) && die 3 "pkg/ and $RUNTIME/ are missing; run scripts/vendor-blood-pkgs to install $PIN"
+  mv "$expected_pkg" pkg
+  mkdir -p "$(dirname "$RUNTIME")"
+  mv "$expected_runtime" "$RUNTIME"
+  note "installed $count files from $PIN into pkg/ and $RUNTIME/"
   exit 0
 fi
 
-if diff -u <(listing "$extract_dir") <(listing pkg) >"$tmp/listing.diff"; then
-  note "pkg/ matches $PIN byte for byte ($count files)"
+if [[ ! -d pkg || ! -d $RUNTIME ]]; then
+  ((check == 1)) && die 3 "pkg/ or $RUNTIME/ is missing; run scripts/vendor-blood-pkgs --check after a full install"
+  die 1 "only part of the pinned tree is present; remove pkg/ and $RUNTIME/ to re-vendor"
+fi
+
+if diff -u <(listing "$expected_pkg") <(listing pkg) >"$tmp/pkg.diff" &&
+  diff -u <(listing "$expected_runtime") <(listing "$RUNTIME") >"$tmp/runtime.diff"; then
+  note "pkg/ and $RUNTIME/ match $PIN byte for byte ($count files)"
   exit 0
 fi
 
-cat "$tmp/listing.diff" >&2
+cat "$tmp/pkg.diff" "$tmp/runtime.diff" >&2
 if ((check == 1)); then
-  die 1 "pkg/ does not match $PIN; nothing was modified"
+  die 1 "the vendored trees do not match $PIN; nothing was modified"
 fi
-die 1 "pkg/ differs from $PIN; refusing to overwrite (remove pkg/ to re-vendor)"
+die 1 "the vendored trees differ from $PIN; refusing to overwrite (remove pkg/ and $RUNTIME/ to re-vendor)"
