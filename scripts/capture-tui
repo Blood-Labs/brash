@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# capture-tui: render an agent TUI headlessly and dump what a copy contains.
+#
+# Usage: scripts/capture-tui [opencode|codex|claude] [--cols N] [--rows N] [--out DIR] [--prompt TEXT] [--dry-run]
+# Defaults: harness=opencode, cols=80, rows=60, out=.harness/captures/<harness>-<cols>x<rows>
+# Dependency: python3 and pyte (PYTE_LIB, default /tmp/opencode/paste-probe/lib).
+# Exit codes: 0 ok, 2 usage/dependency, 3 capture failed or empty output.
+set -euo pipefail
+
+usage() { sed -n '2,8p' "$0" | sed 's/^# ?//'; }
+harness=opencode; cols=80; rows=60; out=""; dry=0; prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    opencode|codex|claude) harness=$1 ;;
+    --cols) cols=$2; shift ;;
+    --rows) rows=$2; shift ;;
+    --out) out=$2; shift ;;
+    --prompt) prompt=$2; shift ;;
+    --dry-run) dry=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "usage: $0 [opencode|codex|claude] [--cols N] [--rows N] [--out DIR] [--prompt TEXT] [--dry-run]" >&2; exit 2 ;;
+  esac
+  shift
+done
+out=${out:-.harness/captures/$harness-${cols}x${rows}}
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+project=${CAPTURE_PROJECT:-/tmp/opencode/paste-probe/project}
+default_prompt="Reply with exactly one fenced bash code block and nothing else. Do not run any tools. The block holds this one command: scripts/check session.blood 6 && blood test session_tests.blood --filter 'attach from 0 receives output' --fail-fast --verbose --report json --out /tmp/opencode/session-report.json"
+prompt=${prompt:-$default_prompt}
+
+cmd=(); send=""
+case "$harness" in
+  opencode) cmd=(opencode) ;;
+  codex)    cmd=(codex -C "$project"); send="0.2:DOWN,0.2:DOWN,0.2:ENTER" ;;
+  claude)   cmd=(claude --model haiku); send="0.4:DOWN,0.4:ENTER" ;;
+esac
+
+if ! PYTHONPATH=${PYTE_LIB:-/tmp/opencode/paste-probe/lib} python3 -c 'import pyte' 2>/dev/null; then
+  echo "missing dependency: python3 pyte (set PYTE_LIB to a directory containing it)" >&2
+  exit 2
+fi
+
+mkdir -p "$out"
+args=(--cmd "${cmd[*]}" --cwd "$project" --cols "$cols" --rows "$rows" --prompt "$prompt" \
+  --boot-idle 3 --boot-max 40 --reply-idle 7 --reply-max 200 --out "$out")
+[ -n "$send" ] && args+=(--send "$send")
+
+if [ "$dry" = 1 ]; then
+  printf 'PYTHONPATH=%s timeout %s python3 %s' "${PYTE_LIB:-/tmp/opencode/paste-probe/lib}" "${CAPTURE_TIMEOUT:-300}" "$root/tools/capture.py"
+  printf ' %q' "${args[@]}"
+  printf '\n'
+  exit 0
+fi
+
+PYTHONPATH=${PYTE_LIB:-/tmp/opencode/paste-probe/lib} timeout "${CAPTURE_TIMEOUT:-300}" \
+  python3 "$root/tools/capture.py" "${args[@]}"
+test -s "$out/screen-reply.txt" || { echo "capture produced no screen-reply.txt" >&2; exit 3; }
+echo "out: $out"

@@ -1,0 +1,3 @@
+     scripts/check session.blood 6 && blood test session_tests.blood --filter
+     'attach from 0 receives output' --fail-fast --verbose --report json --out
+     /tmp/opencode/session-report.json

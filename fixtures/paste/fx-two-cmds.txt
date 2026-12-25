@@ -1,0 +1,2 @@
+cd /tmp
+git clone https://example.com/x.git
