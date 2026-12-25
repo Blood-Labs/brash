@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# M0 gate: vendor bytes, probe repeat, PTY harness, paste fixtures, startup and
+# interactive baselines, then baseline validation and install.
+#
+# Usage:
+#   scripts/gate [--plain] [--details] [-h|--help]
+#
+# Default output uses emoji stage markers; --plain is ASCII-only. Progress and
+# captured command output go to stderr, verdict lines to stdout. The gate stops
+# at the first failed stage with exit 1; usage errors exit 2.
+set -euo pipefail
+
+readonly PIN=edaac4917b4f33f7f2b53953348788b79a9b4ba4
+readonly BLOOD_CLONE=/tmp/opencode/blood
+readonly BASELINE_DIR=bench/baselines
+readonly STARTUP_JSON=$BASELINE_DIR/startup.json
+readonly INTERACTIVE_JSONL=$BASELINE_DIR/interactive.jsonl
+readonly PASTE_FIXTURES=(
+  fixtures/paste/fx-oc-80.txt
+  fixtures/paste/fx-cx-hard-80.txt
+  fixtures/paste/fx-ls.txt
+  fixtures/paste/fx-two-cmds.txt
+)
+readonly TRUNCATED_FIXTURE=fixtures/paste/fx-cc-truncated.txt
+
+usage() {
+  cat <<'EOF'
+Run the Brash M0 gate.
+
+Usage:
+  scripts/gate [--plain] [--details]
+
+Options:
+  --plain     ASCII-only output instead of emoji stage markers.
+  --details   Echo captured command output for every stage to stderr.
+  -h, --help  Show this help.
+
+Stages: vendor bytes, probe repeat, PTY benchmark build, paste fixtures,
+startup benchmark, interactive benchmark, baseline validation.
+Exits 0 only when every stage passes; stops at the first failure with exit 1.
+EOF
+}
+
+die_usage() {
+  printf 'gate: %s\n' "$*" >&2
+  exit 2
+}
+
+plain=0
+details=0
+while (($# > 0)); do
+  case $1 in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --plain)
+      plain=1
+      shift
+      ;;
+    --details)
+      details=1
+      shift
+      ;;
+    *)
+      die_usage "unknown option: $1"
+      ;;
+  esac
+done
+
+cd "$(dirname "$0")/.."
+
+if ((plain)); then
+  M_PROGRESS="[..]"
+  M_OK="[ok]"
+  M_FAIL="[FAIL]"
+  M_INFO="[i]"
+else
+  M_PROGRESS="⏳"
+  M_OK="✅"
+  M_FAIL="❌"
+  M_INFO="ℹ️ "
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp/opencode}/brash-gate.XXXXXX")
+cleanup() {
+  [[ -n ${tmp-} && -d ${tmp-} ]] && rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+note() {
+  printf '%s %s\n' "$M_PROGRESS" "$*" >&2
+}
+
+verdict() {
+  printf '%s %s\n' "$M_OK" "$*"
+}
+
+info() {
+  printf '%s %s\n' "$M_INFO" "$*"
+}
+
+stage_log=$tmp/stage.log
+run_stage() {
+  local name=$1
+  shift
+  : >"$stage_log"
+  note "$name"
+  if ( "$@" ) >"$stage_log" 2>&1; then
+    verdict "$name"
+    if ((details)); then
+      sed 's/^/  /' "$stage_log" >&2
+    fi
+    return 0
+  fi
+  printf '%s %s\n' "$M_FAIL" "$name" >&2
+  sed 's/^/  /' "$stage_log" >&2
+  printf 'gate: failed at stage: %s\n' "$name" >&2
+  exit 1
+}
+
+stage_vendor() {
+  scripts/vendor-blood-pkgs --check
+}
+
+stage_probe() {
+  blood check
+  blood test
+  blood build brash.main -o ./brash
+  ./brash -c exit
+}
+
+stage_pty_build() {
+  mkdir -p build
+  blood build ptybench.main -o build/ptybench
+}
+
+stage_paste() {
+  python3 tools/repair-prototype.py "${PASTE_FIXTURES[@]}" >"$tmp/paste.out"
+  cat "$tmp/paste.out"
+  local passes
+  passes=$(grep -c ': PASS' "$tmp/paste.out")
+  [[ $passes -eq 4 ]] || {
+    printf 'expected 4 PASS lines, got %s\n' "$passes" >&2
+    return 1
+  }
+  local controls
+  controls=$(sed -n 's/^[[:space:]]*//p' "$tmp/paste.out" |
+    grep -E '^(cd|pushd|popd|exit|exec|source|set|export|unset|git) ' |
+    sort -u | wc -l)
+  [[ $controls -ge 2 ]] || {
+    printf 'expected 2 distinct control commands, got %s\n' "$controls" >&2
+    return 1
+  }
+  test -s "$TRUNCATED_FIXTURE"
+}
+
+stage_startup() {
+  local bbench_bin
+  if bbench_bin=$(command -v bbench); then
+    printf 'using installed bbench: %s\n' "$bbench_bin"
+  else
+    local cache=/tmp/opencode/brash-gate-bbench-$PIN
+    if [[ ! -x $cache/bbench ]]; then
+      printf 'building bbench from %s in %s\n' "$PIN" "$cache"
+      git -C "$BLOOD_CLONE" cat-file -e "$PIN^{commit}"
+      rm -rf "$cache"
+      mkdir -p "$cache"
+      git -C "$BLOOD_CLONE" archive --format=tar "$PIN" -- apps/bbench pkg/binfmt std |
+        tar -xf - -C "$cache"
+      printf 'Workspace {\n toolchain: "0.0.22"\n members: ["std", "apps/bbench", "pkg/binfmt"]\n}\n' >"$cache/workspace.blood"
+      (cd "$cache" && blood build bbench.main -o ./bbench)
+    fi
+    bbench_bin=$cache/bbench
+  fi
+  # Configured fish prints pywal OSC sequences to stdout, so cross-group stdout
+  # parity would disqualify it for a timing baseline; --no-verify skips only
+  # that comparison, not timing or exit-code measurement.
+  "$bbench_bin" -w 3 -r 30 --no-verify --json "$tmp/startup.json" \
+    -n fish-bare 'fish --no-config -c exit' \
+    -n fish-config 'fish -c exit' \
+    -n brash './brash -c exit' \
+    -n dash 'dash -c exit'
+  python3 - "$tmp/startup.json" <<'PY'
+import json
+import sys
+
+d = json.load(open(sys.argv[1]))
+assert d.get("parity_ok") is True, "parity not ok"
+cfg = d.get("config", {})
+assert cfg.get("warmup") == 3, f"warmup {cfg.get('warmup')}"
+assert cfg.get("runs") == 30, f"runs {cfg.get('runs')}"
+results = d.get("results", [])
+want = ["fish-bare", "fish-config", "brash", "dash"]
+assert [r.get("name") for r in results] == want, [r.get("name") for r in results]
+for r in results:
+    assert not r.get("disqualified"), f"{r['name']} disqualified"
+    stats = r.get("stats", {})
+    assert stats.get("runs") == 30, f"{r['name']} runs {stats.get('runs')}"
+    assert stats.get("median_s", 0) > 0, f"{r['name']} median"
+    assert r.get("parity", {}).get("exit_code") == 0, f"{r['name']} exit"
+print("startup groups: " + ", ".join(f"{r['name']} {r['stats']['runs']}" for r in results))
+PY
+}
+
+stage_interactive() {
+  build/ptybench --runs 30 >"$tmp/interactive.jsonl" 2>"$tmp/ptybench.stderr"
+  cat "$tmp/ptybench.stderr" >&2
+  python3 - "$tmp/interactive.jsonl" <<'PY'
+import json
+import sys
+
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert len(rows) == 60, len(rows)
+keys = {"shell", "run", "first_byte_ns", "prompt_ns", "repaint_ns", "enter_ns"}
+counts = {}
+for r in rows:
+    assert set(r) == keys, sorted(r)
+    assert r["shell"] in ("fish-bare", "fish-config"), r["shell"]
+    for k in ("run", "first_byte_ns", "prompt_ns", "repaint_ns", "enter_ns"):
+        assert isinstance(r[k], int) and r[k] > 0, (k, r[k])
+    counts[r["shell"]] = counts.get(r["shell"], 0) + 1
+assert counts == {"fish-bare": 30, "fish-config": 30}, counts
+print(f"interactive rows: {len(rows)} (fish-bare {counts['fish-bare']}, fish-config {counts['fish-config']})")
+PY
+}
+
+stage_baselines() {
+  python3 - "$tmp/startup.json" "$tmp/interactive.jsonl" <<'PY'
+import json
+import sys
+
+startup = json.load(open(sys.argv[1]))
+rows = [json.loads(line) for line in open(sys.argv[2])]
+results = startup.get("results", [])
+assert startup.get("parity_ok") is True
+assert [r.get("name") for r in results] == ["fish-bare", "fish-config", "brash", "dash"]
+for r in results:
+    assert r["stats"]["runs"] == 30 and not r.get("disqualified")
+    assert r.get("parity", {}).get("exit_code") == 0
+assert startup.get("config", {}).get("warmup") == 3
+assert len(rows) == 60
+counts = {"fish-bare": 0, "fish-config": 0}
+keys = {"shell", "run", "first_byte_ns", "prompt_ns", "repaint_ns", "enter_ns"}
+for r in rows:
+    assert set(r) == keys
+    assert all(isinstance(r[k], int) and r[k] > 0 for k in keys - {"shell"})
+    counts[r["shell"]] += 1
+assert counts == {"fish-bare": 30, "fish-config": 30}
+PY
+  if grep -Eq '/home/[A-Za-z0-9._-]+|ghp_[A-Za-z0-9]+|sk-[A-Za-z0-9]+' "$tmp/startup.json" "$tmp/interactive.jsonl"; then
+    echo "private path or token found in baseline data" >&2
+    return 1
+  fi
+  mkdir -p "$BASELINE_DIR"
+  cp "$tmp/startup.json" "$STARTUP_JSON"
+  cp "$tmp/interactive.jsonl" "$INTERACTIVE_JSONL"
+}
+
+report_startup() {
+  python3 - "$STARTUP_JSON" <<'PY'
+import json
+import sys
+
+d = json.load(open(sys.argv[1]))
+print("startup: " + ", ".join(
+    f"{r['name']} {r['stats']['runs']} runs ({r['stats']['median_s'] * 1000:.3f} ms median)"
+    for r in d["results"]))
+PY
+}
+
+report_interactive() {
+  python3 - "$INTERACTIVE_JSONL" <<'PY'
+import json
+import sys
+
+rows = [json.loads(line) for line in open(sys.argv[1])]
+shells = {}
+for r in rows:
+    shells[r["shell"]] = shells.get(r["shell"], 0) + 1
+print(f"interactive: {len(rows)} samples (fish-bare {shells['fish-bare']}, fish-config {shells['fish-config']})")
+PY
+}
+
+run_stage "vendor bytes" stage_vendor
+run_stage "probe repeat: blood check, blood test, build, ./brash -c exit" stage_probe
+run_stage "PTY benchmark build" stage_pty_build
+run_stage "paste fixtures" stage_paste
+info "paste: 4 fixtures pass; R10 (cc-truncated) pending M1, not a pass"
+run_stage "startup benchmark: 4 groups x 30 runs" stage_startup
+run_stage "interactive benchmark: 2 shells x 30 runs" stage_interactive
+run_stage "baseline validation and install" stage_baselines
+
+report_startup
+report_interactive
+verdict "baselines installed: $STARTUP_JSON and $INTERACTIVE_JSONL"
+printf '%s M0 gate passed\n' "$M_OK"

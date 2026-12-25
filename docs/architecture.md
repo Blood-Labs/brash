@@ -1,0 +1,151 @@
+# Brash M0 architecture
+
+M0 is a measured scaffold, not a shell. It proves the pinned Blood toolchain
+builds a probe, that the probe has a deliberately tiny argument surface, and
+that a PTY harness can measure fish startup and interactive latency reproducibly.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `workspace.blood` | Toolchain `0.0.22`; members `.` (the `brash` package), `bench/ptybench`, and the ten vendored packages. |
+| `package.blood` | Root package `brash`: entry `brash.main`, caps `.Fs .Env .Stdio .Tty .Process .Clock .Scheduler`, and the declared (unused) job-control FFI symbols `kill`, `tcgetpgrp`, `tcsetpgrp`. |
+| `app/main.blood` | Argument dispatch and the M0 entry. `namespace app` holds the pure dispatch/execute path; a thin `namespace brash` `main` forwards to it because the manifest entry is `brash.main`. |
+| `app/main_tests.blood` | Tty-free dispatch tests. |
+| `bench/ptybench/` | Package `ptybench` (entry `ptybench.main`) using `pkg/pty` for the interactive benchmark. |
+| `pkg/` | Vendored Blood packages from the pin (see below). |
+| `std/rt/term_exit/` | Vendored runtime sources required by `pkg/terminal/exit_ir_audit_tests.blood`; not a workspace member and not linked into either binary. |
+| `scripts/vendor-blood-pkgs` | Re-vendors from one commit object, verifies every byte, refuses to overwrite a differing tree. |
+| `scripts/gate` | Runs every M0 check and regenerates `bench/baselines/`. |
+| `build/`, `/brash` | Local outputs, ignored by Git. |
+| `bench/baselines/` | Retained startup JSON and interactive JSONL from the last passing gate. |
+
+`workspace.blood` lists `.` because the root package must be a member for its
+entry to build; `members` is otherwise exactly the vendored set plus
+`bench/ptybench`.
+
+## Vendored packages
+
+All come from commit `edaac4917b4f33f7f2b53953348788b79a9b4ba4` in
+`/tmp/opencode/blood`; `pkg/.version` records that full hash. The vendor script
+extracts only these paths, preserves nested layout and file modes, compares a
+fresh temporary extraction with the destination by path, mode and SHA-256, and
+installs only when both `pkg/` and `std/rt/term_exit/` are absent.
+
+| Package | Intended use |
+|---|---|
+| `pkg/ansi` | SGR/escape scanning for the renderer and syntax highlighting. |
+| `pkg/fuzzy` | Suggestion and history ranking, later Ctrl-R pager filtering. |
+| `pkg/trie` | Abbreviation and history-prefix indexes. |
+| `pkg/toml` | Parsing the TOML configuration surface. |
+| `pkg/config` | Layered config loading, dotenv sources, snapshots. |
+| `pkg/ui/tokens` | Theme tokens, text measurement and rich-text spans. |
+| `pkg/ui/doc` | Document model contracts for rendered text. |
+| `pkg/terminal` | Input decoding (CSI, kitty, bracketed paste), screen/grid state, diff encoding, capability detection, sanitization. |
+| `pkg/pty` | PTY spawn, timed reads, writes and child reaping; used by `bench/ptybench`. |
+| `pkg/tui` | Layout, widgets and pager for completion and history lists. |
+| `std/rt/term_exit` | Signal-safe terminal-restore runtime sources; vendored byte-faithfully so the audited terminal test sees the real pinned tree instead of a missing path. |
+
+No vendored package is modified. License and notice copies (`pkg/LICENSE`,
+`pkg/THIRD-PARTY-NOTICES.md`) travel with the packages.
+
+## Probe surface
+
+`app/main.blood` accepts exactly two argument vectors:
+
+- `-c exit` — exit 0 with no output.
+- `--version` — one line beginning `brash` (`brash m0`).
+
+Everything else (`-c false`, `-c 'echo pwned'`, `--bogus`, no arguments, bare
+`-c`, extra arguments) exits nonzero with zero bytes on stdout and stderr. The
+text after `-c` is classified, never executed; there is no startup config, no
+`source`, and no shell delegation. Dispatch is a pure `fn dispatch(args: Vec<str>) -> Mode`
+covered by eight argument-shape tests; the executable path only writes the
+version line.
+
+The job-control FFI symbols are declared in `package.blood` but no code calls
+them in M0.
+
+## PTY benchmark design
+
+`bench/ptybench` measures two fish modes per invocation:
+
+- `fish-bare`: `fish --no-config`.
+- `fish-config`: `fish` with the real user configuration loaded.
+
+Each run spawns fish in an 80x24 PTY (`WinSize.new(24, 80)`) in `/tmp` with a
+fresh isolated environment: `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `TMPDIR` point
+under `/tmp/opencode/ptybench-<salt>/`. History and state writes therefore never
+touch the real fish data; the user's data is never deleted. The real prompt is
+preserved by copying the configured `fish_prompt` function with `functions -c`,
+replacing it with a wrapper that calls the copy (or prints `> ` when absent), then
+appending a counter-marked sentinel. The sentinel is unique per run and changes
+on the next prompt (`..._1__`, `..._2__`), so the next complete sentinel is
+unambiguous.
+
+Timing uses the monotonic clock (`std.perf.now_ns()`):
+
+- `first_byte_ns`: spawn to first output byte.
+- `prompt_ns`: spawn to first complete sentinel, including startup noise.
+- `repaint_ns`: sending the first character of `true` to the first non-echo
+  output; pure echo of the sent byte is skipped.
+- `enter_ns`: Enter after `true` to the next complete sentinel.
+
+Every event has a 5-second deadline, enforced by repeated timed reads with the
+remaining budget. Missing sentinel, early EOF, timeout and missing repaint are
+failures; every path reaps the child with `Pty.kill_and_close`. Prompt contents
+are never printed or logged. Each sample is one stdout JSON object with integer
+nanoseconds; progress goes to stderr. Deadline, chunk-splitting, echo and CLI
+logic are covered by seven tty-free tests.
+
+## Exact commands
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+scripts/vendor-blood-pkgs --check
+blood check
+blood test
+blood build brash.main -o ./brash
+./brash -c exit
+
+mkdir -p build
+blood build ptybench.main -o build/ptybench
+
+python3 tools/repair-prototype.py \
+  fixtures/paste/fx-oc-80.txt fixtures/paste/fx-cx-hard-80.txt \
+  fixtures/paste/fx-ls.txt fixtures/paste/fx-two-cmds.txt
+test -s fixtures/paste/fx-cc-truncated.txt
+
+bbench -w 3 -r 30 --no-verify --json bench/baselines/startup.json \
+  -n fish-bare 'fish --no-config -c exit' \
+  -n fish-config 'fish -c exit' \
+  -n brash './brash -c exit' \
+  -n dash 'dash -c exit'
+build/ptybench --runs 30 > bench/baselines/interactive.jsonl
+
+scripts/gate --plain
+```
+
+`--no-verify` applies only to stdout-hash parity: the configured fish prints
+pywal OSC sequences to stdout, so cross-group stdout equality is not a meaningful
+timing gate. Exit codes are still checked per group, and the probe itself repeats
+`./brash -c exit` through the gate.
+
+When `bbench` is not on `PATH`, the gate builds `bbench.main` from the same pinned
+object in an isolated checkout under `/tmp/opencode/brash-gate-bbench-<pin>`:
+it archives `apps/bbench`, `pkg/binfmt` and `std`, writes a temporary
+`workspace.blood` (toolchain `0.0.22`, members `std`, `apps/bbench`,
+`pkg/binfmt`), builds once, and reuses the binary. `/tmp/opencode/blood` is only
+read through `git archive`.
+
+## Gate stages
+
+`scripts/gate` stops at the first failure and exits 1; usage errors exit 2.
+Progress and captured command output go to stderr, verdict lines to stdout.
+Stages: vendor bytes, probe repeat (`blood check`, `blood test`, build, run),
+PTY build, paste fixtures (four PASS lines, two distinct control commands,
+non-empty truncated fixture), startup benchmark, interactive benchmark, and
+baseline validation plus install. Validation runs before any copy, so a failed
+run leaves the prior `bench/baselines/` files untouched. `--plain` is ASCII-only;
+`--details` echoes each stage's captured output.
