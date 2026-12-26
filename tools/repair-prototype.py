@@ -9,7 +9,10 @@ row padding and the gutter indent), then decide each line break:
   JOIN, no space    the break sits inside a token: prev ends in - / . _ = : @ ,
                     (or - / inside an open quote), and prev is not a bare
                     separator such as "/", "--" or "="
-  BREAK             prev is finished and next starts a known command
+  JOIN, newline     prev ends in an active (odd) run of backslashes outside
+                    quotes: keep the continuation backslash and its LF
+  BREAK             prev is finished and next starts a known command, or prev
+                    ends in an even run of backslashes (the LF is a real break)
 
 Commands stay newline-separated for the fish buffer. The whole result must pass
 `fish --no-execute -c`; otherwise the raw paste is kept. An ellipsis means the
@@ -96,9 +99,40 @@ def lex_state(line: str):
     return quote, depth, bool(TRAILING_OP.search(line.rstrip()))
 
 
+def end_backslashes(line: str):
+    """Return (quote|None, count of trailing backslashes) for a raw row.
+
+    Backslashes are consumed as escapes outside single quotes, where fish keeps
+    most of them literal. An odd run outside quotes escapes the row's newline
+    (a continuation); an even run only spells literal backslashes, so the
+    newline there is a real break and must not become an escaped space.
+    """
+    quote = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        i += 1
+    return quote, len(line) - len(line.rstrip("\\"))
+
+
 def decide(prev: str, nxt: str):
     """Return ("join", sep) or ("break", None) for one line boundary."""
     quote, depth, trailing_op = lex_state(prev)
+    end_quote, backslashes = end_backslashes(prev)
+    if end_quote is None and backslashes:
+        if backslashes % 2:
+            # An active continuation: keep the backslash and the newline it
+            # escapes instead of turning it into an escaped space.
+            return "join", "\n"
+        return "break", None
     last = prev.split()[-1] if prev.split() else ""
     if trailing_op:
         return "join", " "
@@ -119,13 +153,19 @@ def decide(prev: str, nxt: str):
 
 
 def normalize(text: str):
-    """Strip fences, markers, row padding and gutter indents; drop blank rows."""
+    """Strip fences, markers, row padding and gutter indents; drop blank rows.
+
+    A standalone marker row is a prompt prefix only when it appears before any
+    text. After text it may be data copied from the source row (for example
+    `echo ●`), so it is kept and the boundary rules decide its place.
+    """
     lines = []
     for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw.strip()
         if not line or FENCE.match(line):
             continue
         if line in STANDALONE_MARKERS:
+            lines.append(line)
             continue
         for marker in PREFIX_MARKERS:
             if line.startswith(marker + " "):
@@ -133,6 +173,11 @@ def normalize(text: str):
                 break
         if line:
             lines.append(line)
+    start = 0
+    while start < len(lines) and lines[start] in STANDALONE_MARKERS:
+        start += 1
+    if start and start < len(lines):
+        lines = lines[start:]
     return lines
 
 
