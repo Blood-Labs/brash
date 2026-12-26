@@ -16,7 +16,10 @@ that a PTY harness can measure fish startup and interactive latency reproducibly
 | `pkg/` | Vendored Blood packages from the pin (see below). |
 | `std/rt/term_exit/` | Vendored runtime sources required by `pkg/terminal/exit_ir_audit_tests.blood`; not a workspace member and not linked into either binary. |
 | `scripts/vendor-blood-pkgs` | Re-vendors from one commit object, verifies every byte, refuses to overwrite a differing tree. |
-| `scripts/gate` | Runs every M0 check and regenerates `bench/baselines/`. |
+| `scripts/gate` | Runs every M0 check, including the paste gauntlet, and regenerates `bench/baselines/`. |
+| `tools/repair-prototype.py` | Python draft of the smart-paste joiner and the `analyze(raw)` review contract. |
+| `tools/paste-gauntlet.py` | Frozen 51-check scorer for the joiner over `brash-paste-replay.zip` and `fixtures/paste/`. |
+| `fixtures/paste/` | Paste fixtures: seven expected texts and one truncation WARN kept byte-exact. |
 | `build/`, `/brash` | Local outputs, ignored by Git. |
 | `bench/baselines/` | Retained startup JSON and interactive JSONL from the last passing gate. |
 
@@ -99,6 +102,34 @@ are never printed or logged. Each sample is one stdout JSON object with integer
 nanoseconds; progress goes to stderr. Deadline, chunk-splitting, echo and CLI
 logic are covered by seven tty-free tests.
 
+## Paste repair contract
+
+`tools/repair-prototype.py` is the draft joiner intended for the M1 paste
+handler. It normalizes a kitty-style copy (fences, prompt markers, trailing row
+padding and gutter indent), then chooses a boundary at each line break: one
+space, no space, or a real newline. `analyze(raw)` is the review contract a shell
+will consume:
+
+- `raw` — the exact input, kept as undo frame 0.
+- `text` — the suggested repaired buffer.
+- `warnings` — reason strings such as truncation or a parser refusal.
+- `review` — true when an explicit choice is required before Enter may run
+  anything. A warned paste or any multi-row paste requires review; a clean
+  single-row identity does not.
+- `candidates` — every reachable boundary variant (space, no space, newline).
+  A warned paste offers only `raw`; enumeration stops at 256 strings. Row
+  normalization loses indentation, so no candidate re-adds it.
+
+Truncation is checked on the untouched paste before normalization: an ellipsis
+means the harness dropped text, so the raw bytes win. The suggested `text` must
+then pass the parser gate (`fish --no-config --no-execute -c`); a parse failure
+keeps the exact raw bytes plus a visible reason instead of guessing. Candidate
+variants are not individually parse-checked yet, so a shell must reparse the
+chosen candidate before arming Enter. `--stdin` prints the retained raw text on
+stdout, the reason on stderr, and exits 1. `analyze()` and the gauntlet never
+execute pasted text; fish runs only with `--no-execute`, and no shell UI or Enter
+path exists yet.
+
 ## Exact commands
 
 ```sh
@@ -120,6 +151,11 @@ python3 tools/repair-prototype.py \
   fixtures/paste/fx-cc-live.txt
 test -s fixtures/paste/fx-cc-truncated.txt
 
+python3 tools/paste-gauntlet.py --self-test
+python3 tools/paste-gauntlet.py --gate
+python3 tools/paste-gauntlet.py --baseline-check   # historical G0 proof only
+python3 tools/paste-gauntlet-tests.py
+
 bbench -w 3 -r 30 --no-verify --json bench/baselines/startup.json \
   -n fish-bare 'fish --no-config -c exit' \
   -n fish-config 'fish -c exit' \
@@ -135,6 +171,12 @@ pywal OSC sequences to stdout, so cross-group stdout equality is not a meaningfu
 timing gate. Exit codes are still checked per group, and the probe itself repeats
 `./brash -c exit` through the gate.
 
+`--gate` exits 0 only when all 51 gauntlet checks pass. `--self-test` verifies
+only harness integrity and verdict sensitivity, so it stays green for any
+subject. `--baseline-check` is the historical G0 proof: it reproduces the frozen
+26/51 score of prototype `b9e433b`/`fa52bf9` and reports a stale subject digest
+after an accepted fix. It is not part of `scripts/gate`.
+
 When `bbench` is not on `PATH`, the gate builds `bbench.main` from the same pinned
 object in an isolated checkout under `/tmp/opencode/brash-gate-bbench-<pin>`:
 it archives `apps/bbench`, `pkg/binfmt` and `std`, writes a temporary
@@ -147,8 +189,9 @@ read through `git archive`.
 `scripts/gate` stops at the first failure and exits 1; usage errors exit 2.
 Progress and captured command output go to stderr, verdict lines to stdout.
 Stages: vendor bytes, probe repeat (`blood check`, `blood test`, build, run),
-PTY build, paste fixtures (seven PASS lines, two distinct control commands,
-non-empty truncated fixture), startup benchmark, interactive benchmark, and
-baseline validation plus install. Validation runs before any copy, so a failed
-run leaves the prior `bench/baselines/` files untouched. `--plain` is ASCII-only;
-`--details` echoes each stage's captured output.
+PTY build, paste (gauntlet `--self-test` and `--gate`, then seven PASS lines,
+two distinct control commands, non-empty truncated fixture), startup benchmark,
+interactive benchmark, and baseline validation plus install. Validation runs
+before any copy, so a failed run leaves the prior `bench/baselines/` files
+untouched. `--plain` is ASCII-only; `--details` echoes each stage's captured
+output.

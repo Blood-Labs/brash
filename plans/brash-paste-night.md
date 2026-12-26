@@ -8,6 +8,32 @@ Orchestrator: current session. Worker model: `opendesign/deepseek-v4.1-flash-eco
 
 Turn `tools/repair-prototype.py` from a heuristic command joiner into a safe paste-repair core whose ambiguous boundaries are explicit choices. Fix the four defects from `docs/11-brash-paste-diagnostic.md` first, measured by a frozen gauntlet. Stop before features that need user calls. Port to Blood only after the Python contract and gauntlet are green.
 
+## Progress and evidence
+
+Accepted on `night/2026-12-25-paste-gauntlet`; this worktree starts at `81aa4e0`.
+
+| Card | Accepted commit | Gauntlet score |
+|---|---|---|
+| G0 frozen gauntlet | `b72838e` | 26/51 |
+| G1 parser gate + truncation | `41aa1f7` | 30/51 |
+| G2 command recognition | `c86fa8c` | 33/51 |
+| G3 literal spans (markers, backslash continuations) | `f113d4f` | 35/51 |
+| G4 review candidates (`analyze`) | `81aa4e0` | 51/51 |
+
+Accepted score sequence: 26 → 30 → 33 → 35 → 51. The frozen baseline
+(`--baseline-check`) is historical G0 proof only; after these fixes it reports
+the pinned subject digest as stale by design. Current commands:
+
+```sh
+python3 tools/paste-gauntlet.py --self-test
+python3 tools/paste-gauntlet.py --gate
+python3 tools/paste-gauntlet-tests.py
+```
+
+G5 docs and gate integration is complete pending merge. G6 (Blood port) is the
+next stretch item. No Blood port or shell/executor UI exists yet; review
+candidates are only exposed by the prototype.
+
 ## Frozen baseline
 
 Evidence is tracked in this repo as `docs/11-brash-paste-diagnostic.md` and `brash-paste-replay.zip`.
@@ -17,7 +43,7 @@ Known baseline at `b9e433b` / `fa52bf9`:
 - Replay audit: 6 identical-copy collision pairs; 35 selections; `--shell fish` passes the audit of the old prototype.
 - Prototype defects: no parser gate in `repair()`/`--stdin`; truncation checked too late; assignment/absolute/quoted command recognition wrong; normalization and lexer ignore literal context.
 
-Score must report at least: existing fixture passes (target 7/7 + exact warning raw), new fixture behaviors (target 8/8), collision choices (target 6/6), defect repros (target 4/4), clean soft-copy identity (target 12/12), and total assertions. Every attempt logs before/after metric, tests, verdict (kept/reverted) in `tools/paste-gauntlet-decisions.tsv` (gitignored or explicitly scoped in plan).
+Score must report at least: existing fixture passes (target 7/7 + exact warning raw), new fixture behaviors (target 8/8), collision choices (target 6/6), defect repros (target 4/4), clean soft-copy identity (target 12/12), and total assertions. Every attempt logs before/after metric, tests, verdict (kept/reverted) in `.harness/paste-night/decisions.tsv` (ignored).
 
 ## Hill-climb rules
 
@@ -30,12 +56,13 @@ Score must report at least: existing fixture passes (target 7/7 + exact warning 
 
 ## Card queue (adjust only with evidence)
 
-- **G0** — build frozen gauntlet: extract replay corpus into repo; add `tools/paste-gauntlet.py` scoring current prototype; prove baseline and sensitivity; no prototype behavior change. Done-check: exact command prints baseline and existing 7/8 tests are assertions.
-- **G1** — parser gate + exact raw fallback on all entry points (`repair`, `--stdin`, warning paths); invalid candidate returns raw bytes and nonzero/declared reason; truncation check before normalization. Done-check: gauntlet defect cases pass; no regression.
-- **G2** — normalization and lexer spans: preserve markers/fences/indentation inside literals; check backslash continuation, comments, quotes; command recognition for `CI=1`, quoted names, absolute paths; one factor at a time.
-- **G3** — review contract: `analyze(raw)` returns raw, normalized rows, candidate boundaries with space/none/newline choices, warnings/review reason; `repair()` only suggests/review candidate; collision pairs prove choices include both originals.
-- **G4** — fixture/gate/docs integration: update `scripts/gate`, README, architecture, plan §7 and regression tests. Commit only after full gauntlet + Fish parser checks.
-- **G5 (stretch)** — port pure repair core to `core/repair.blood` with tests mirroring G3; only if G0–G4 verified and time remains. No UI/executor scope.
+- **G0** — build frozen gauntlet: extract replay corpus into repo; add `tools/paste-gauntlet.py` scoring current prototype; prove baseline and sensitivity; no prototype behavior change. Done-check: exact command prints baseline and existing 7/8 tests are assertions. Accepted `b72838e`: 26/51.
+- **G1** — parser gate + exact raw fallback on all entry points (`repair`, `--stdin`, warning paths); invalid candidate returns raw bytes and nonzero/declared reason; truncation check before normalization. Done-check: gauntlet defect cases pass; no regression. Accepted `41aa1f7`: 30/51.
+- **G2** — command recognition: accept fish assignment prefixes (`CI=1`, `CI=`), stop stripping quotes before lookup, and reject absolute paths as command starts. Accepted `c86fa8c`: 33/51.
+- **G3** — literal spans: preserve markers and fences inside literals; keep active backslash continuations, comments and quoted newlines; one factor at a time. Accepted `f113d4f`: 35/51.
+- **G4** — review contract: `analyze(raw)` returns exact raw, suggested text, warnings, `review`, and candidate boundaries with space/no-space/newline choices; collision pairs prove both originals stay reachable. Accepted `81aa4e0`: 51/51.
+- **G5** — docs and gate integration: run gauntlet `--self-test`/`--gate` in `scripts/gate` paste stage, update `docs/architecture.md` contract and commands, and record progress here. Do not touch `README.md` (pre-existing uncommitted edits in the main worktree). Complete pending merge.
+- **G6 (stretch)** — port the pure repair core to `core/repair.blood` with tests mirroring G4's review contract; only after G5 merges and time remains. No UI/executor scope.
 
 ## Verification commands
 
