@@ -19,6 +19,7 @@ Accepted on `night/2026-12-25-paste-gauntlet`; this worktree starts at `81aa4e0`
 | G2 command recognition | `c86fa8c` | 33/51 |
 | G3 literal spans (markers, backslash continuations) | `f113d4f` | 35/51 |
 | G4 review candidates (`analyze`) | `81aa4e0` | 51/51 |
+| G6 pure core port (`core/repair.blood`) | `912403f` | 51/51 (prototype unchanged) + 1026 Blood tests |
 
 Accepted score sequence: 26 → 30 → 33 → 35 → 51. The frozen baseline
 (`--baseline-check`) is historical G0 proof only; after these fixes it reports
@@ -30,9 +31,16 @@ python3 tools/paste-gauntlet.py --gate
 python3 tools/paste-gauntlet-tests.py
 ```
 
-G5 docs and gate integration is complete pending merge. G6 (Blood port) is the
-next stretch item. No Blood port or shell/executor UI exists yet; review
-candidates are only exposed by the prototype.
+G5 docs and gate integration is complete pending merge. G6 (Blood port) is
+complete: `core/repair.blood` is a pure, capability-free port of the G4 contract
+(`caps: []`, caller-supplied command index, candidate cap 256) with 19 tests
+mirroring the fixture, warning, collision and literal evidence. No UI, parser
+gate or executor is wired to it, and `brash` still executes nothing beyond
+`-c exit`/`--version`. G7 (docs wrap) is in progress. Observed in this G7
+worktree at `912403f`: `blood check` ok, `blood test` 1026 passed / 0 failed
+(with `BLOOD_TOOLCHAIN=0.0.22`), `python3 tools/paste-gauntlet.py --gate`
+PASSES (51/51), `--self-test` exit 0. Full `scripts/gate --plain` was not run
+here; the orchestrator verifies it separately.
 
 ## Frozen baseline
 
@@ -62,7 +70,8 @@ Score must report at least: existing fixture passes (target 7/7 + exact warning 
 - **G3** — literal spans: preserve markers and fences inside literals; keep active backslash continuations, comments and quoted newlines; one factor at a time. Accepted `f113d4f`: 35/51.
 - **G4** — review contract: `analyze(raw)` returns exact raw, suggested text, warnings, `review`, and candidate boundaries with space/no-space/newline choices; collision pairs prove both originals stay reachable. Accepted `81aa4e0`: 51/51.
 - **G5** — docs and gate integration: run gauntlet `--self-test`/`--gate` in `scripts/gate` paste stage, update `docs/architecture.md` contract and commands, and record progress here. Do not touch `README.md` (pre-existing uncommitted edits in the main worktree). Complete pending merge.
-- **G6 (stretch)** — port the pure repair core to `core/repair.blood` with tests mirroring G4's review contract; only after G5 merges and time remains. No UI/executor scope.
+- **G6 (stretch)** — port the pure repair core to `core/repair.blood` with tests mirroring G4's review contract; only after G5 merges and time remains. No UI/executor scope. Accepted `912403f`: 19 Blood tests (1026 workspace total), `blood check` ok, gauntlet `--gate` still 51/51, candidate cap 256 and caller-supplied command index preserved. No parser gate, UI or executor wiring.
+- **G7** — docs wrap for the accepted Blood core: `docs/architecture.md` gains the `core/` member, pure-core API and toolchain caveat; this plan records G6 and the night run. Docs only. In progress in `night/paste-gauntlet-g7`.
 
 ## Verification commands
 

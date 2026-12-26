@@ -8,8 +8,9 @@ that a PTY harness can measure fish startup and interactive latency reproducibly
 
 | Path | Purpose |
 |---|---|
-| `workspace.blood` | Toolchain `0.0.22`; members `.` (the `brash` package), `bench/ptybench`, and the ten vendored packages. |
+| `workspace.blood` | Toolchain `0.0.22`; members `.` (the `brash` package), `core`, `bench/ptybench`, and the ten vendored packages. |
 | `package.blood` | Root package `brash`: entry `brash.main`, caps `.Fs .Env .Stdio .Tty .Process .Clock .Scheduler`, and the declared (unused) job-control FFI symbols `kill`, `tcgetpgrp`, `tcsetpgrp`. |
+| `core/` | Package `core`: pure paste-repair analysis with no capabilities. Namespace `core` (`CANDIDATE_CAP` 256); see the `core` package section below. |
 | `app/main.blood` | Argument dispatch and the M0 entry. `namespace app` holds the pure dispatch/execute path; a thin `namespace brash` `main` forwards to it because the manifest entry is `brash.main`. |
 | `app/main_tests.blood` | Tty-free dispatch tests. |
 | `bench/ptybench/` | Package `ptybench` (entry `ptybench.main`) using `pkg/pty` for the interactive benchmark. |
@@ -24,7 +25,7 @@ that a PTY harness can measure fish startup and interactive latency reproducibly
 | `bench/baselines/` | Retained startup JSON and interactive JSONL from the last passing gate. |
 
 `workspace.blood` lists `.` because the root package must be a member for its
-entry to build; `members` is otherwise exactly the vendored set plus
+entry to build; `members` is otherwise exactly the vendored set, `core`, and
 `bench/ptybench`.
 
 ## Vendored packages
@@ -130,10 +131,34 @@ stdout, the reason on stderr, and exits 1. `analyze()` and the gauntlet never
 execute pasted text; fish runs only with `--no-execute`, and no shell UI or Enter
 path exists yet.
 
+## `core` package
+
+`core/` ports the reviewed Python contract to Blood (`912403f`). Package
+`core` is pure: `caps: []`, no FFI, no filesystem, environment, process or
+`PATH` access, and namespace `core`. Callers supply the in-memory command
+index, so recognition never reads the shell's real command table. Public API:
+
+- `truncated(raw)` — harness-truncation check on the untouched paste.
+- `normalize(raw)` — row splitting and copy cleanup.
+- `decide(prev, next, index)` — one boundary, given the caller's command index.
+- `repair(raw, index)` — the suggested text plus warnings.
+- `analyze(raw, index)` — the review contract: exact `raw`, `text`,
+  `warnings`, `review`, and `candidates` (every reachable boundary variant,
+  baseline first, capped at `CANDIDATE_CAP` = 256 strings).
+
+The parser gate, shell UI, Enter path and executor wiring are deliberately not
+here: `core` cannot run fish or anything else, and the parser check still lives
+in the Python prototype and M1 shell. `brash` therefore remains a probe that
+only answers `-c exit` and `--version`; nothing in the executable consumes
+`core` yet.
+
 ## Exact commands
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+# The workspace pins Blood 0.0.22. If the local `blood` default is newer (this
+# host moved to 0.0.23 during the night run), set BLOOD_TOOLCHAIN=0.0.22.
+export BLOOD_TOOLCHAIN=0.0.22
 
 scripts/vendor-blood-pkgs --check
 blood check
@@ -176,6 +201,12 @@ only harness integrity and verdict sensitivity, so it stays green for any
 subject. `--baseline-check` is the historical G0 proof: it reproduces the frozen
 26/51 score of prototype `b9e433b`/`fa52bf9` and reports a stale subject digest
 after an accepted fix. It is not part of `scripts/gate`.
+
+After the `core` port `blood test` runs 1026 tests (19 of them in
+`core/repair_tests.blood`), and `blood check` covers the new member. The
+joiner's 51-check evidence still comes from the Python prototype:
+`tools/paste-gauntlet.py --gate` scores `tools/repair-prototype.py`, not
+`core/repair.blood`, and no Blood gate exists yet.
 
 When `bbench` is not on `PATH`, the gate builds `bbench.main` from the same pinned
 object in an isolated checkout under `/tmp/opencode/brash-gate-bbench-<pin>`:
