@@ -12,13 +12,15 @@ row padding and the gutter indent), then decide each line break:
   BREAK             prev is finished and next starts a known command
 
 Commands stay newline-separated for the fish buffer. The whole result must pass
-`fish --no-execute -c`; otherwise the raw paste is kept. A trailing ellipsis
-means the harness dropped text: warn and keep raw, never guess.
+`fish --no-execute -c`; otherwise the raw paste is kept. An ellipsis means the
+harness dropped text: warn and keep raw, never guess.
 
 Usage:
   python3 repair-prototype.py FILES...
-  python3 repair-prototype.py --stdin      # repaired text only, for a clipboard probe
+  python3 repair-prototype.py --stdin      # repaired text, else exact raw + reason
 Exit 0 when every fixture matches expectation(); print PASS/FAIL per file.
+`--stdin` keeps the exact raw input on stdout, prints the reason on stderr and
+exits 1 whenever repair warns (truncation or a fish parse refusal).
 """
 import os
 import re
@@ -40,7 +42,6 @@ BARE = {"/", "-", "--", "=", ":", "..", ".", ",", "+", "@"}
 PREFIX_MARKERS = ("⏺", "❯", "›", "●", "$")
 STANDALONE_MARKERS = {"⏺", "❯", "›", "●", "$", ">"}
 FENCE = re.compile(r"^\s*(?:```|~~~)")
-TRUNCATED = re.compile(r"…|\.\.\.$")
 TRAILING_OP = re.compile(r"(?:&&|\|\||[|>&;(]|\\)$")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -129,15 +130,34 @@ def normalize(text: str):
     return lines
 
 
-def truncated(lines) -> bool:
-    return any(TRUNCATED.search(line) for line in lines)
+def truncated(text) -> bool:
+    """True when the raw paste shows that the harness dropped text.
+
+    Checked on the untouched paste, before any normalization: the Unicode
+    ellipsis means text was lost wherever it appears, and a row ending in ASCII
+    `...` is the older trailing-ellipsis heuristic. A list of rows is accepted so
+    callers that already split the paste keep working.
+    """
+    if not isinstance(text, str):
+        text = "\n".join(text)
+    if "…" in text:
+        return True
+    return any(row.endswith("...") for row in text.split("\n"))
 
 
 def repair(text: str):
-    """Return (repaired_text, warnings). Truncated pastes are left unjoined."""
+    """Return (repaired_text, warnings). Truncated pastes are left unjoined.
+
+    Truncation is checked on the raw input before normalization, so a warning
+    never hands back a stripped or joined buffer. The fully repaired candidate
+    is then parse-checked with fish; when that fails the raw paste is kept.
+
+    The whole input this function receives is the candidate that gets checked,
+    so a caller holding surrounding buffer text must pass it in the same string.
+    """
+    if truncated(text):
+        return text, ["truncated: harness dropped text; kept raw"]
     lines = normalize(text)
-    if truncated(lines):
-        return "\n".join(lines), ["truncated: harness dropped text; kept raw"]
     out = []
     for line in lines:
         if not out:
@@ -148,13 +168,29 @@ def repair(text: str):
             out[-1] = out[-1] + sep + line
         else:
             out.append(line)
-    return "\n".join(out), []
+    candidate = "\n".join(out)
+    ok, detail = fish_syntax_check(candidate)
+    if not ok:
+        return text, [f"parse: repaired candidate rejected ({detail}); kept raw"]
+    return candidate, []
+
+
+def fish_syntax_check(text: str):
+    """Parse-check text with fish, never executing it. Returns (ok, detail)."""
+    try:
+        result = subprocess.run(
+            ["fish", "--no-config", "--no-execute", "-c", text],
+            capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"fish could not run: {exc}"
+    if result.returncode == 0:
+        return True, "fish -n ok"
+    detail = " ".join(result.stderr.split()) or f"empty stderr, exit {result.returncode}"
+    return False, f"fish -n exit {result.returncode}: {detail}"
 
 
 def fish_syntax_ok(text: str) -> bool:
-    result = subprocess.run(["fish", "--no-config", "--no-execute", "-c", text],
-                            capture_output=True, text=True)
-    return result.returncode == 0
+    return fish_syntax_check(text)[0]
 
 
 def expectation(path: str):
@@ -184,9 +220,16 @@ def expectation(path: str):
 
 def main():
     if sys.argv[1:] == ["--stdin"]:
-        text, warnings = repair(sys.stdin.read())
-        for warning in warnings:
-            print(f"# {warning}", file=sys.stderr)
+        raw = sys.stdin.read()
+        text, warnings = repair(raw)
+        if warnings:
+            # Refusal contract: the exact retained input on stdout, the reason
+            # on stderr, and a nonzero exit so no caller treats it as repaired.
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            for warning in warnings:
+                print(f"# {warning}", file=sys.stderr)
+            return 1
         print(text)
         return 0
     bad = 0
