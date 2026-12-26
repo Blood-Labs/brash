@@ -8,6 +8,9 @@ build/
 # Local harness state, history and raw captures
 .harness/
 
+# Agent worktree checkouts
+.worktrees/
+
 # Python caches
 __pycache__/
 *.pyc
