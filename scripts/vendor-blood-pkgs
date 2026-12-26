@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Vendor the pinned Blood sources this repository builds against.
 #
-# The sources come from one exact commit object (never a release tag) of the
-# local Blood clone. Extraction happens in a throwaway directory, then the
-# result is compared byte for byte with the destinations. Absent destinations
-# are installed; identical destinations are accepted; different destinations
-# are refused without touching anything.
+# The sources come from exact commit objects (never a release tag) of the
+# local Blood clone. `pkg/verify` is pinned separately from the rest because
+# its newer revision needs a std.tape API that the 0.0.22 toolchain lacks.
+# Extraction happens in a throwaway directory, then each tree is compared byte
+# for byte with its own pin. Absent destinations are installed; identical
+# destinations are accepted; different destinations are refused without
+# touching anything.
 #
 # Usage:
 #   scripts/vendor-blood-pkgs [--check] [--source DIR]
 #   scripts/vendor-blood-pkgs --help
 #
-#   --check       Verify the pin and every extracted byte, never install.
+#   --check       Verify each pin and every extracted byte, never install.
 #   --source DIR  Local Blood clone to read from (default: /tmp/opencode/blood).
 #
 # Exits 0 on success/identical content, 1 on pin or content mismatch, 2 on
@@ -19,10 +21,17 @@
 set -euo pipefail
 
 readonly PIN=edaac4917b4f33f7f2b53953348788b79a9b4ba4
+# `pkg/regex/package.blood` declares `test_deps: [verify]`. The edaac491
+# revision of `pkg/verify` calls `std.tape.ShrinkCursor`, absent from the 0.0.22
+# toolchain and renamed under 0.0.23, so `pkg/verify` alone comes from the
+# 0.0.19 release commit.
+readonly VERIFY_PIN=2d107f137191b2c89b36998034017627a48fbf34
 readonly DEFAULT_SOURCE=/tmp/opencode/blood
 readonly VERSION_FILE=.version
+# Vendored from PIN, except VERIFY_PACKAGES which come from VERIFY_PIN.
 readonly PACKAGES=(
   pkg/ansi
+  pkg/regex
   pkg/fuzzy
   pkg/terminal
   pkg/pty
@@ -32,6 +41,9 @@ readonly PACKAGES=(
   pkg/ui/tokens
   pkg/ui/doc
   pkg/tui
+)
+readonly VERIFY_PACKAGES=(
+  pkg/verify
 )
 # `pkg/terminal/exit_ir_audit_tests.blood` reads this runtime tree from the
 # repository root, so the audit is only truthful when the sources are vendored
@@ -51,7 +63,7 @@ Usage:
   scripts/vendor-blood-pkgs [--check] [--source DIR]
 
 Options:
-  --check        Verify the pin and every extracted byte; never install or modify anything.
+  --check        Verify each pin and every extracted byte; never install or modify anything.
   --source DIR   Local Blood clone to read from (default: /tmp/opencode/blood).
   -h, --help     Show this help.
 
@@ -61,7 +73,8 @@ Behavior:
   Different either  Refuse and exit nonzero without overwriting anything.
   --check           The same comparison, but never install; missing trees fail.
 
-The full pinned commit hash is written to pkg/.version.
+The pinned commit hashes are written to pkg/.version: the PIN line first, then
+one line per separately pinned tree.
 EOF
 }
 
@@ -119,6 +132,12 @@ pin_type=$(git -C "$source_dir" cat-file -t "$PIN" 2>/dev/null) ||
 resolved=$(git -C "$source_dir" rev-parse "$PIN^{commit}")
 [[ $resolved == "$PIN" ]] || die 1 "pinned object $PIN resolved to $resolved"
 
+verify_pin_type=$(git -C "$source_dir" cat-file -t "$VERIFY_PIN" 2>/dev/null) ||
+  die 1 "pinned commit $VERIFY_PIN is missing from $source_dir"
+[[ $verify_pin_type == commit ]] || die 1 "pinned object $VERIFY_PIN is a $verify_pin_type, not a commit"
+verify_resolved=$(git -C "$source_dir" rev-parse "$VERIFY_PIN^{commit}")
+[[ $verify_resolved == "$VERIFY_PIN" ]] || die 1 "pinned object $VERIFY_PIN resolved to $verify_resolved"
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp/opencode}/brash-vendor.XXXXXX")
 cleanup() {
   [[ -n ${tmp-} && -d ${tmp-} ]] && rm -rf "$tmp"
@@ -133,7 +152,12 @@ git -C "$source_dir" archive --format=tar "$PIN" -- \
   "${PACKAGES[@]}" "${LICENSE_FILES[@]}" "$RUNTIME" |
   tar -xf - -C "$staging" || die 1 "failed to extract $PIN"
 
-for required in "${PACKAGES[@]}"; do
+note "extracting $VERIFY_PIN for ${VERIFY_PACKAGES[*]} from $source_dir"
+git -C "$source_dir" archive --format=tar "$VERIFY_PIN" -- \
+  "${VERIFY_PACKAGES[@]}" |
+  tar -xf - -C "$staging" || die 1 "failed to extract $VERIFY_PIN"
+
+for required in "${PACKAGES[@]}" "${VERIFY_PACKAGES[@]}"; do
   [[ -d $staging/$required ]] || die 1 "pinned tree is missing $required"
 done
 for required in "${LICENSE_FILES[@]}"; do
@@ -151,6 +175,9 @@ for license in "${LICENSE_FILES[@]}"; do
 done
 
 printf '%s\n' "$PIN" >"$expected_pkg/$VERSION_FILE"
+for tree in "${VERIFY_PACKAGES[@]}"; do
+  printf '%s %s\n' "$tree" "$VERIFY_PIN" >>"$expected_pkg/$VERSION_FILE"
+done
 
 expected_runtime=$staging/$RUNTIME
 
@@ -179,7 +206,7 @@ if [[ ! -d pkg && ! -d $RUNTIME ]]; then
   mv "$expected_pkg" pkg
   mkdir -p "$(dirname "$RUNTIME")"
   mv "$expected_runtime" "$RUNTIME"
-  note "installed $count files from $PIN into pkg/ and $RUNTIME/"
+  note "installed $count files from $PIN (${VERIFY_PACKAGES[*]} from $VERIFY_PIN) into pkg/ and $RUNTIME/"
   exit 0
 fi
 
@@ -188,14 +215,17 @@ if [[ ! -d pkg || ! -d $RUNTIME ]]; then
   die 1 "only part of the pinned tree is present; remove pkg/ and $RUNTIME/ to re-vendor"
 fi
 
-if diff -u <(listing "$expected_pkg") <(listing pkg) >"$tmp/pkg.diff" &&
-  diff -u <(listing "$expected_runtime") <(listing "$RUNTIME") >"$tmp/runtime.diff"; then
-  note "pkg/ and $RUNTIME/ match $PIN byte for byte ($count files)"
+pkg_drift=0
+runtime_drift=0
+diff -u <(listing "$expected_pkg") <(listing pkg) >"$tmp/pkg.diff" || pkg_drift=1
+diff -u <(listing "$expected_runtime") <(listing "$RUNTIME") >"$tmp/runtime.diff" || runtime_drift=1
+if ((pkg_drift == 0 && runtime_drift == 0)); then
+  note "pkg/ and $RUNTIME/ match $PIN (${VERIFY_PACKAGES[*]} from $VERIFY_PIN) byte for byte ($count files)"
   exit 0
 fi
 
 cat "$tmp/pkg.diff" "$tmp/runtime.diff" >&2
 if ((check == 1)); then
-  die 1 "the vendored trees do not match $PIN; nothing was modified"
+  die 1 "the vendored trees do not match $PIN (${VERIFY_PACKAGES[*]} pinned to $VERIFY_PIN); nothing was modified"
 fi
-die 1 "the vendored trees differ from $PIN; refusing to overwrite (remove pkg/ and $RUNTIME/ to re-vendor)"
+die 1 "the vendored trees differ from $PIN (${VERIFY_PACKAGES[*]} pinned to $VERIFY_PIN); refusing to overwrite (remove pkg/ and $RUNTIME/ to re-vendor)"
