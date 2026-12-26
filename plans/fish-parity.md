@@ -158,7 +158,7 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
 ### Phase 0: foundation
 
 - [x] **`plan-install`** (orchestrator) Record `git status --short`. Write `plans/fish-parity.md` and `prompts/fish-parity-worker.md`. Check: `git ls-files --error-unmatch plans/fish-parity.md prompts/fish-parity-worker.md`. Commit `docs(plan): add fish-parity`.
-- [ ] **`contracts`** Files: `lang/{package,ast}.blood`, `shell/{package,state}.blood`, `workspace.blood`, `package.blood`. The types above plus stubs that return exit 2. Check: `blood check && blood test`, still 1,036 or more passing. Commit `feat(lang): add shell contracts`.
+- [x] **`contracts`** Files: `lang/{package,ast}.blood`, `shell/{package,state}.blood`, `workspace.blood`, `package.blood`. The types above plus stubs that return exit 2. Check: `blood check && blood test`, still 1,036 or more passing. Commit `feat(lang): add shell contracts`. Done: `blood check` ok, `blood test` 1056/1056 (baseline 1036), commit `8ae4c03`.
 - [ ] **`regex-vendor`** Files: `scripts/vendor-blood-pkgs`, `pkg/regex/`, `workspace.blood`. Add `pkg/regex` to `PACKAGES`. The script refuses a differing tree, so move `pkg/` and `std/rt/term_exit/` to the scratch directory first, then reinstall. If its tests need `pkg/verify`, vendor that too. Check: `scripts/vendor-blood-pkgs --check`, and `git status` shows no modified vendored file. Commit `build: vendor Blood regex package`.
 - [ ] **`oracle`** Files: `tools/fish-diff.py`, `tools/fish-pty.py`, `fixtures/conformance/`, `fixtures/pty/`. At least 150 snippets across the groups named below. Check: running fish against itself with `--subject fish` matches 100%; `./brash` fails. Commit `test: add fish differential oracle`.
 
@@ -259,19 +259,19 @@ Aliases: `python` uses `python3`, `apt-get` uses `apt`, `pip3` uses `pip`. For `
 
 If `listing` or `comp-repo` is waiting for Kevin, skip it and continue with cards that do not need it.
 
-**Shared wiring.** Any brash card may also edit `workspace.blood`, `package.blood`, `shell/state.blood`, `shell/eval.blood`, `app/main.blood` and `app/repl.blood`, only to connect its own feature.
+**Shared wiring.** Any brash card may also edit `workspace.blood`, `package.blood`, `lang/ast.blood`, `shell/state.blood`, `shell/eval.blood`, `app/main.blood` and `app/repl.blood`, only to connect its own feature. `lang/ast.blood` is listed because the `lexer` and `parser` cards replace the `tokens`/`parse` stub bodies there.
 
 **Loop for each card**
 
 1. Create the worktree and launch the worker in the background. `CARD` is the prompt's only variable:
 
    ```bash
-   cd /home/kevin/coding/brash
+   cd /home/kevin/coding/blood/brash
    CARD=lexer
    git worktree add ".worktrees/fish-parity-$CARD" -b "fish-parity-$CARD" main
    cd ".worktrees/fish-parity-$CARD"
    opencode run -m 'opendesign/deepseek-v4.1-flash-eco' \
-     "$(sed "s/{{CARD_ID}}/$CARD/g" /home/kevin/coding/brash/prompts/fish-parity-worker.md)"
+     "$(sed "s/{{CARD_ID}}/$CARD/g" /home/kevin/coding/blood/brash/prompts/fish-parity-worker.md)"
    ```
 
    `comp-*` cards do the same from `/home/kevin/coding/blood-completions`, except `comp-repo`, which runs in that new directory without a worktree, and `comp-vendor`, which belongs to brash.
@@ -294,7 +294,7 @@ If `listing` or `comp-repo` is waiting for Kevin, skip it and continue with card
 Complete one card of the Brash fish-parity plan: {{CARD_ID}}
 
 Read first
-1. /home/kevin/coding/brash/plans/fish-parity.md: the sections "Scope", "Design", "How parity is judged", "Run it" (for Shared wiring), and card {{CARD_ID}} only.
+1. /home/kevin/coding/blood/brash/plans/fish-parity.md: the sections "Scope", "Design", "How parity is judged", "Run it" (for Shared wiring), and card {{CARD_ID}} only.
 2. The files your card names, and the contract files they import.
 3. For Blood syntax: ~/.blood/toolchains/v0.0.22/share/skill/SKILL.md. For exact signatures, search std.sig and pkg.sig in that directory. Do not guess an API.
 
@@ -349,7 +349,7 @@ Risks
 ## Verification
 
 ```bash
-cd /home/kevin/coding/brash
+cd /home/kevin/coding/blood/brash
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_TOOLCHAIN=0.0.22
 blood check && blood test && blood build brash.main -o ./brash
 tools/fish-diff.py && tools/fish-pty.py      # every snippet and screen matches fish
@@ -363,3 +363,4 @@ By hand, in a kitty window running `./brash`: accept a suggestion, expand an abb
 ## Progress and review notes
 
 - 2026-12-26: `plan-install` done: plan and prompt committed. No workers launched, no completions repo created. Fish behavior in the corrections table was observed by running fish 3.7.0.
+- 2026-12-26: `contracts` merged (`8ae4c03`). Reviewed diff: types match this plan; stubs return 2. The worker also added four stub-pin test files under later cards' names (`lang/lex_tests`, `lang/parse_tests`, `shell/eval_tests`, `shell/builtins_core_tests`); accepted, each file says its owning card replaces it. Shared wiring now includes `lang/ast.blood`. Repo moved to `/home/kevin/coding/blood/brash`; plan and prompt paths updated.

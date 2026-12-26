@@ -1,7 +1,7 @@
 Complete one card of the Brash fish-parity plan: {{CARD_ID}}
 
 Read first
-1. /home/kevin/coding/brash/plans/fish-parity.md: the sections "Scope", "Design", "How parity is judged", "Run it" (for Shared wiring), and card {{CARD_ID}} only.
+1. /home/kevin/coding/blood/brash/plans/fish-parity.md: the sections "Scope", "Design", "How parity is judged", "Run it" (for Shared wiring), and card {{CARD_ID}} only.
 2. The files your card names, and the contract files they import.
 3. For Blood syntax: ~/.blood/toolchains/v0.0.22/share/skill/SKILL.md. For exact signatures, search std.sig and pkg.sig in that directory. Do not guess an API.
 
