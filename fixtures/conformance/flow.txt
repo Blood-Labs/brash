@@ -1,0 +1,112 @@
+echo start
+
+%%
+true; echo ok
+
+%%
+false; echo after
+
+%%
+true; and echo yes
+
+%%
+false; and echo no
+
+%%
+true; or echo no
+
+%%
+false; or echo yes
+
+%%
+test -e /; and echo path-exists
+
+%%
+test -e /nope_missing; or echo path-absent
+
+%%
+not true; echo $status
+
+%%
+not false; echo $status
+
+%%
+echo $status
+
+%%
+false; echo $status
+
+%%
+if true; echo yes; end
+
+%%
+if false; echo yes; else; echo no; end
+
+%%
+if false; echo a; else if true; echo b; end
+
+%%
+set -l x 3; if test $x -gt 2; echo big; end
+
+%%
+for i in 1 2 3; echo $i; end
+
+%%
+for i in (seq 3); echo item $i; end
+
+%%
+set -l s 0; for i in 1 2 3 4; set s (math $s + $i); end; echo $s
+
+%%
+while false; echo never; end; echo done
+
+%%
+set -l n 0; while test $n -lt 3; echo $n; set n (math $n + 1); end
+
+%%
+switch apple; case apple; echo fruit; case bear; echo animal; end
+
+%%
+switch z; case a b; echo ab; case '*'; echo other; end
+
+%%
+function greet; echo hello; end; greet
+
+%%
+function add; math $argv[1] + $argv[2]; end; add 2 5
+
+%%
+function countargs; count $argv; end; countargs a b c
+
+%%
+function early; return 3; end; early; echo $status
+
+%%
+begin; echo block; end
+
+%%
+echo (echo nested)
+
+%%
+echo (string upper (echo abc))
+
+%%
+echo pre(echo mid)post
+
+%%
+for i in 1 2; if test $i -eq 2; echo two; end; end
+
+%%
+set -l x 0; while test $x -lt 2; set x (math $x + 1); if test $x -eq 2; echo reached; end; end
+
+%%
+if test -d /; echo root; end
+
+%%
+echo "semi;colon"
+
+%%
+function nested; function inner; echo inner; end; inner; end; nested
+
+%%
+set -l list a b c; for x in $list; echo $x; end

@@ -1,0 +1,6 @@
+{
+  "name": "history-up",
+  "setup": "",
+  "keys": "echo first\recho second\r\u001b[A",
+  "mask": []
+}

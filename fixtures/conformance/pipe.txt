@@ -1,0 +1,88 @@
+echo hello | cat
+
+%%
+echo hello | string upper
+
+%%
+printf 'a\nb\nc\n' | wc -l
+
+%%
+printf 'b\na\n' | sort
+
+%%
+echo alpha beta | string split ' '
+
+%%
+echo alpha beta | string split ' ' | string upper
+
+%%
+echo abc | string sub -l 2
+
+%%
+echo abcdef | string sub -s 2 -l 2
+
+%%
+false | true; echo $pipestatus
+
+%%
+true | false | true; echo $pipestatus
+
+%%
+echo hi | count
+
+%%
+printf 'x\ny\n' | count
+
+%%
+echo hi | grep hi
+
+%%
+echo hi | grep nope; echo $status
+
+%%
+echo hi | head -n 1
+
+%%
+printf '1\n2\n3\n' | tail -n 1
+
+%%
+printf 'a b\nc d\n' | string split -n ' '
+
+%%
+printf 'a\nb\nc\n' | string join ','
+
+%%
+echo hello | string replace l L
+
+%%
+echo abc | string length
+
+%%
+echo 'a,b,c' | string split ','
+
+%%
+echo hi | string match 'h*'
+
+%%
+echo hi | string match -r 'h(.)'
+
+%%
+echo hi | string escape
+
+%%
+echo 'a b' | string escape
+
+%%
+echo abc | string replace -a a A
+
+%%
+printf 'a\n\nb\n' | string match -v '' 
+
+%%
+echo '  hi  ' | string trim
+
+%%
+echo hi | cat | cat
+
+%%
+printf 'a\nb\n' | string collect

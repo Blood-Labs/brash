@@ -1,0 +1,6 @@
+{
+  "name": "tab-file",
+  "setup": "touch alpha.txt",
+  "keys": "cat alph\t",
+  "mask": []
+}

@@ -1,0 +1,6 @@
+{
+  "name": "masked-output",
+  "setup": "",
+  "keys": "echo fish\r",
+  "mask": ["fish"]
+}

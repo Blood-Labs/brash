@@ -1,0 +1,6 @@
+{
+  "name": "unclosed-quote",
+  "setup": "",
+  "keys": "echo 'open\r",
+  "mask": []
+}

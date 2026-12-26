@@ -1,0 +1,61 @@
+_ hello
+
+%%
+echo (_ hello)
+
+%%
+_ 'a b'
+
+%%
+set_color --print red
+
+%%
+set_color -p blue
+
+%%
+isatty; echo $status
+
+%%
+fish_vi_key_bindings; echo $status
+
+%%
+mkdir -p $HOME/p1; fish_add_path $HOME/p1; contains $HOME/p1 $PATH; echo $status
+
+%%
+mkdir -p $HOME/p2; fish_add_path --prepend $HOME/p2; contains $HOME/p2 $PATH; echo $status
+
+%%
+echo (count $history)
+
+%%
+set -q fish_pid; echo $status
+
+%%
+echo (count $fish_pid)
+
+%%
+status is-interactive; echo $status
+
+%%
+status is-login; echo $status
+
+%%
+echo "greeting=[$fish_greeting]"
+
+%%
+echo $SHLVL
+
+%%
+abbr -a gco 'git checkout'; abbr --show
+
+%%
+abbr --show
+
+%%
+history; echo $status
+
+%%
+type -q echo; echo $status
+
+%%
+dirs

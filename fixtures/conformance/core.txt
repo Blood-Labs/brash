@@ -1,0 +1,154 @@
+set -l x hello; echo $x
+
+%%
+set -g y world; echo $y
+
+%%
+set -l a 1 2 3; echo $a
+
+%%
+set -l a 1 2 3; echo $a[2]
+
+%%
+set -l a 1 2 3; echo $a[2..3]
+
+%%
+set -l a 1 2 3; echo $a[-1]
+
+%%
+set -l a 1 2 3; set -e a[2]; echo $a
+
+%%
+set -l a 1 2 3; set a[2] 9; echo $a
+
+%%
+set -l a 1 2 3; set -a a 4 5; echo $a
+
+%%
+set -l a 1 2 3; set -p a 0; echo $a
+
+%%
+set -l x; echo "x=[$x]"
+
+%%
+set -l x abc; set -e x; echo "x=[$x]"
+
+%%
+set -q PATH; echo $status
+
+%%
+set -q NOPE_NOT_SET; echo $status
+
+%%
+set -lx FOO bar; echo $FOO
+
+%%
+echo a b c
+
+%%
+echo -n hi; echo there
+
+%%
+printf '%s-%s\n' a b
+
+%%
+printf '%d\n' 42
+
+%%
+printf '%05d\n' 42
+
+%%
+printf '%s\n' one two
+
+%%
+printf '%.2f\n' 3.14159
+
+%%
+count a b c
+
+%%
+count
+
+%%
+count (printf 'a\nb\n')
+
+%%
+contains b a b c; echo $status
+
+%%
+contains z a b c; echo $status
+
+%%
+contains -i b a b c
+
+%%
+test -n abc; echo $status
+
+%%
+test -z ''; echo $status
+
+%%
+test 3 -gt 2; echo $status
+
+%%
+test a = a; echo $status
+
+%%
+test -e /; echo $status
+
+%%
+[ -d /tmp ]; echo $status
+
+%%
+[ 1 -lt 2 ]; echo $status
+
+%%
+cd /; pwd
+
+%%
+cd /tmp; pwd
+
+%%
+cd /nope_nope; echo $status
+
+%%
+pwd
+
+%%
+command echo builtin-echo
+
+%%
+builtin echo hi
+
+%%
+type echo
+
+%%
+eval 'set -l z 5; echo $z'
+
+%%
+printf 'echo sourced\n' >$HOME/lang.fish; source $HOME/lang.fish
+
+%%
+read; echo $status
+
+%%
+umask
+
+%%
+ulimit -n
+
+%%
+exec echo replaced
+
+%%
+echo $argv
+
+%%
+set -l x abc; echo (string length $x)
+
+%%
+exit 7
+
+%%
+true; echo $status

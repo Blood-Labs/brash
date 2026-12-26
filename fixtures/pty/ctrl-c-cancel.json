@@ -1,0 +1,6 @@
+{
+  "name": "ctrl-c-cancel",
+  "setup": "",
+  "keys": "echo discard\u0003",
+  "mask": []
+}
