@@ -24,7 +24,15 @@ Usage:
 Exit 0 when every fixture matches expectation(); print PASS/FAIL per file.
 `--stdin` keeps the exact raw input on stdout, prints the reason on stderr and
 exits 1 whenever repair warns (truncation or a fish parse refusal).
+
+Review contract: `analyze(raw)` returns the exact `raw`, the suggested `text`
+and `warnings` from `repair()`, a `review` flag, and `candidates`: every
+reachable boundary variant (space, no space, newline) of the normalized rows.
+`review` is true for a warned paste or any multi-row paste, so an ambiguous
+boundary is an explicit choice instead of a silent join; a clean single-row
+identity needs no review.
 """
+import itertools
 import os
 import re
 import shutil
@@ -242,6 +250,82 @@ def fish_syntax_check(text: str):
 
 def fish_syntax_ok(text: str) -> bool:
     return fish_syntax_check(text)[0]
+
+
+# Every separator a normalized line boundary can reach: argument space, hard
+# token join, and the literal newline that keeps the rows as separate lines.
+SEPARATORS = (" ", "", "\n")
+CANDIDATE_CAP = 256
+
+
+def boundary_seps(rows):
+    """Baseline separator per boundary: the decide() join, or "\n" for a break."""
+    seps = []
+    for prev, nxt in zip(rows, rows[1:]):
+        action, sep = decide(prev, nxt)
+        seps.append(sep if action == "join" else "\n")
+    return tuple(seps)
+
+
+def candidate_texts(rows):
+    """All reachable boundary variants of the normalized rows, deterministically.
+
+    Up to CANDIDATE_CAP combinations this enumerates every space/no-space/newline
+    choice, baseline first. A wider paste stays within the cap: the baseline,
+    then single-boundary alternatives in row order, then the three uniform
+    joins if room, so no list grows past the cap; no candidate is parse-checked,
+    only the baseline suggestion.
+    """
+    if not rows:
+        return []
+    if len(rows) == 1:
+        return [rows[0]]
+    base = boundary_seps(rows)
+    n = len(rows) - 1
+    if 3 ** n <= CANDIDATE_CAP:
+        combos = sorted(itertools.product(SEPARATORS, repeat=n),
+                        key=lambda combo: combo != base)
+    else:
+        combos = [base]
+        for index in range(n):
+            if len(combos) + len(SEPARATORS) > CANDIDATE_CAP:
+                break
+            for sep in SEPARATORS:
+                combo = list(base)
+                combo[index] = sep
+                combos.append(tuple(combo))
+        for sep in SEPARATORS:
+            if len(combos) < CANDIDATE_CAP:
+                combos.append((sep,) * n)
+    out = []
+    seen = set()
+    for combo in combos:
+        text = rows[0]
+        for sep, row in zip(combo, rows[1:]):
+            text = text + sep + row
+        if text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def analyze(raw: str):
+    """Review contract: exact raw, suggested text, warnings, review, candidates.
+
+    `text` and `warnings` stay the `repair()` baseline. A warned paste (truncated
+    or parse-refused) offers only the raw frame, never a misleading repair. A
+    multi-row paste needs review because its boundaries could change meaning; a
+    clean single-row identity does not. Candidates are the rows' normalized
+    forms, and their indentation is not recoverable, so no candidate re-adds it.
+    """
+    text, warnings = repair(raw)
+    if warnings:
+        return {"raw": raw, "text": text, "warnings": list(warnings),
+                "review": True, "candidates": [raw]}
+    rows = normalize(raw)
+    return {"raw": raw, "text": text, "warnings": [],
+            "review": len(rows) > 1,
+            "candidates": candidate_texts(rows)}
 
 
 def expectation(path: str):
