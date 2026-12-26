@@ -1,0 +1,142 @@
+/// Tests for `shell.job`: the C job-control shim behind a real PTY.
+///
+/// One test re-execs this test binary with its own test index under a PTY and
+/// sets `BRASH_JOB_HELPER=1`. Every test below checks that variable first: while
+/// it is set, the selected test runs `run_helper` instead, so the child executes
+/// in a real session whose controlling terminal it owns. When unset, the helper
+/// block never runs and the normal test body does.
+namespace shell.job_tests
+
+priv fn helper_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BRASH_JOB_HELPER").is_some()
+}
+
+priv fn read_until_contains(
+    mut p: pty.Pty,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout: std.time.Duration,
+) -> str needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let budget_ns: u64 = if timeout.ns <= 0i64 { 0u64 } else { timeout.ns.to_u64() }
+    let now: u64 = std.perf.now_ns()
+    let deadline: u64 = if std.u64.MAX - now < budget_ns { std.u64.MAX } else { now + budget_ns }
+    loop {
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) { break text }
+        let cur: u64 = std.perf.now_ns()
+        if cur >= deadline { fail std.sys.io(std.sys.IoKind.TimedOut, needle) }
+        let n: u64 = p.read_within(mut buf, std.time.nanos(deadline - cur))?
+        if n == 0u64 { break text }
+    }
+}
+
+/// Runs in the PTY child: this process is a session leader with a controlling
+/// terminal, so `cat` can really own it, stop on Ctrl-Z and be resumed.
+priv fn run_helper() needs { shell.job.JobSys } {
+    let init_err: i32 = shell.job.init(0i32)
+    assert init_err == 0i32
+    let shell_pgrp: i32 = shell.job.owner(0i32)
+    assert shell_pgrp > 0i32
+    let _ = dbg("JOB-HELPER-READY")
+
+    let spawned: Result<i32, i32> = shell.job.spawn(["/bin/cat"], [], [], 0i32, 0i32)
+    let .Ok(child) = spawned else { assert false; return () }
+    assert child > 0i32
+    let owner_before: i32 = shell.job.owner(0i32)
+    assert owner_before == child
+    let _ = dbg("JOB-HELPER-SPAWNED")
+
+    let stopped: Result<shell.job.Status, i32> = shell.job.wait(child, true)
+    let .Ok(st1) = stopped else { assert false; return () }
+    assert st1.kind is .Stopped
+    let _ = dbg("JOB-HELPER-STOPPED")
+
+    assert shell.job.signal(child, shell.job.SIGCONT) == 0i32
+    let resumed: Result<shell.job.Status, i32> = shell.job.wait(child, true)
+    let .Ok(st2) = resumed else { assert false; return () }
+    assert st2.kind is .Continued
+    let _ = dbg("JOB-HELPER-CONTINUED")
+
+    let exited: Result<shell.job.Status, i32> = shell.job.wait(child, true)
+    let .Ok(st3) = exited else { assert false; return () }
+    assert st3.kind is .Exit
+    assert st3.value == 0i32
+    let _ = dbg("JOB-HELPER-EXITED")
+
+    assert shell.job.foreground(0i32, shell_pgrp) == 0i32
+    let owner_after: i32 = shell.job.owner(0i32)
+    assert owner_after == shell_pgrp
+    let _ = dbg("JOB-HELPER-OWN-AFTER")
+    let _ = dbg("JOB-HELPER-END")
+}
+
+test "interactive job owns the terminal, stops, continues, and returns it" {
+    let helper: bool = provide { std.sys.SystemEnv } { helper_enabled() }
+    if helper {
+        provide { shell.job.JobSys } { run_helper() }
+        return ()
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let index: str = std.os.args().get_cloned(0u64).unwrap_or("0")
+        let env_set: Vec<(str, str)> = [("BRASH_JOB_HELPER", "1")]
+        let opts: pty.SpawnOptions = pty.SpawnOptions {
+            env: .Overlay { set: env_set, unset: [] },
+        }
+        let p: pty.Pty = pty.Pty.spawn("/proc/self/exe", [index], opts)?
+        errdefer { let _ = pty.Pty.kill_and_close(move p) }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: str = ""
+
+        out = read_until_contains(mut p, mut buf, "JOB-HELPER-READY", std.time.seconds(5i64))?
+        out = read_until_contains(mut p, mut buf, "JOB-HELPER-SPAWNED", std.time.seconds(5i64))?
+        p.write_all(b"\x1a")?
+        out = read_until_contains(mut p, mut buf, "JOB-HELPER-STOPPED", std.time.seconds(5i64))?
+        out = read_until_contains(mut p, mut buf, "JOB-HELPER-CONTINUED", std.time.seconds(5i64))?
+        p.write_all(b"hello\n")?
+        out = read_until_contains(mut p, mut buf, "hello", std.time.seconds(5i64))?
+        p.write_all(b"\x04")?
+        out = read_until_contains(mut p, mut buf, "JOB-HELPER-END", std.time.seconds(5i64))?
+
+        assert out.contains("JOB-HELPER-EXITED")
+        assert out.contains("JOB-HELPER-OWN-AFTER")
+        let status: pty.ExitStatus = pty.Pty.close(move p)
+        assert status == .Exited(0u32)
+    }
+}
+
+test "two hundred fast spawns leave no zombie" {
+    let helper: bool = provide { std.sys.SystemEnv } { helper_enabled() }
+    if helper {
+        provide { shell.job.JobSys } { run_helper() }
+        return ()
+    }
+    provide { shell.job.JobSys } {
+        for _i in 0..200 {
+            let spawned: Result<i32, i32> = shell.job.spawn(["/bin/true"], [], [], 0i32, -1i32)
+            let .Ok(pid) = spawned else { assert false; return () }
+            let waited: Result<shell.job.Status, i32> = shell.job.wait(pid, true)
+            let .Ok(st) = waited else { assert false; return () }
+            assert st.kind is .Exit
+            assert st.value == 0i32
+        }
+        let leftover: Result<shell.job.Status, i32> = shell.job.wait(-1i32, false)
+        let .Ok(none) = leftover else { assert false; return () }
+        assert none.kind is .None
+    }
+}
+
+test "pipe and memfd create descriptors" {
+    let helper: bool = provide { std.sys.SystemEnv } { helper_enabled() }
+    if helper {
+        provide { shell.job.JobSys } { run_helper() }
+        return ()
+    }
+    provide { shell.job.JobSys } {
+        let pair: Result<(i32, i32), i32> = shell.job.pipe()
+        let .Ok((read_fd, write_fd)) = pair else { assert false; return () }
+        assert read_fd >= 0i32 && write_fd >= 0i32
+        let fd: Result<i32, i32> = shell.job.memfd()
+        let .Ok(mem_fd) = fd else { assert false; return () }
+        assert mem_fd >= 0i32
+    }
+}

@@ -5,8 +5,8 @@ Package {
     src: "app"
     entry: "brash.main"
     caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Clock, .Scheduler]
-    deps: [Dep { name: "lang" }, Dep { name: "shell", caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty] }]
+    deps: [Dep { name: "lang" }, Dep { name: "shell", caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["kill", "tcgetpgrp", "tcsetpgrp"]
+        symbols: ["kill", "tcgetpgrp", "tcsetpgrp", "brash_job_*", "brash_pipe", "brash_memfd", "brash_chdir"]
     }
 }

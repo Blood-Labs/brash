@@ -1,0 +1,155 @@
+/// Job control through `job.c`: the only C surface for spawning, waiting,
+/// signals, pipes and the terminal. The shell owns its terminal, runs every
+/// foreground job in its own process group, and reaps before the next prompt.
+namespace shell.job
+
+/// What one `wait` observed.
+@derive(Copy, std.Eq)
+pub enum WaitKind {
+    None,
+    Exit,
+    Signal,
+    Stopped,
+    Continued,
+}
+
+@derive(Copy, std.Eq)
+pub struct Status {
+    pub kind: WaitKind,
+    pub value: i32,
+}
+
+/// Linux `SIGCONT`; the shell targets Linux. `job.c` uses the platform value.
+pub const SIGCONT: i32 = 18
+
+/// C operations, all implemented once in `job.c`.
+pub extern service JobSys {
+    priv fn init(tty: i32) -> i32 = "brash_job_init"
+    priv fn interrupted() -> i32 = "brash_job_interrupted"
+    priv fn spawn(
+        @ptr argv: [u8],
+        argv_len: u64,
+        @ptr env: [u8],
+        env_len: u64,
+        @ptr fd_pairs: [i32],
+        pairs: u64,
+        pgid: i32,
+        tty: i32,
+    ) -> i32 = "brash_job_spawn"
+    priv fn wait(pgid: i32, block: i32, mut kind: i32, mut value: i32) -> i32 = "brash_job_wait"
+    priv fn foreground(tty: i32, pgid: i32) -> i32 = "brash_job_foreground"
+    priv fn signal(pgid: i32, sig: i32) -> i32 = "brash_job_signal"
+    priv fn owner(tty: i32) -> i32 = "brash_job_owner"
+    priv fn pipe(mut out2: i32) -> i32 = "brash_pipe"
+    priv fn memfd() -> i32 = "brash_memfd"
+    priv fn chdir(@ptr path: [u8]) -> i32 = "brash_chdir"
+}
+
+/// Ignore QUIT/TSTP/TTIN/TTOU, remember INT, make this process a group leader,
+/// and make that group own `tty`. Returns 0 or `-errno`.
+pub fn init(tty: i32) -> i32 needs { JobSys } {
+    JobSys.init(tty)
+}
+
+/// Read and clear the Ctrl-C flag.
+pub fn interrupted() -> bool needs { JobSys } {
+    JobSys.interrupted() != 0i32
+}
+
+priv fn push_nul_list(items: Vec<str>) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for item in items {
+        buf.push_str(item)
+        buf.push_byte(0u8)
+    }
+    buf
+}
+
+/// Spawn `argv` with NUL-separated `env` (empty inherits). `fd_pairs` holds
+/// `(child_fd, parent_fd)` pairs to duplicate. `pgid` 0 starts a new group;
+/// `tty` -1 keeps the job in the background. Returns the child pid or errno.
+pub fn spawn(
+    argv: Vec<str>,
+    env: Vec<str>,
+    fd_pairs: Vec<(i32, i32)>,
+    pgid: i32,
+    tty: i32,
+) -> Result<i32, i32> needs { JobSys } {
+    let args: std.bytes.Bytes = push_nul_list(argv)
+    let environ: std.bytes.Bytes = push_nul_list(env)
+    let fds: Vec<i32> = []
+    for pair in fd_pairs {
+        fds.push(pair.0)
+        fds.push(pair.1)
+    }
+    let pairs: u64 = fds.len() / 2u64
+    let child: i32 = JobSys.spawn(
+        args.view_of(),
+        args.len(),
+        environ.view_of(),
+        environ.len(),
+        fds.view_of(),
+        pairs,
+        pgid,
+        tty,
+    )
+    if child < 0i32 { return .Err(-child) }
+    .Ok(child)
+}
+
+/// Wait for a process group (`pgid > 0`) or any child (`pgid <= 0`) and report
+/// the first exit, signal, stop or continue. Blocking when `block` is true.
+pub fn wait(pgid: i32, block: bool) -> Result<Status, i32> needs { JobSys } {
+    let kind: i32 = 0i32
+    let value: i32 = 0i32
+    let err: i32 = JobSys.wait(pgid, if block { 1i32 } else { 0i32 }, mut kind, mut value)
+    if err < 0i32 { return .Err(-err) }
+    .Ok(Status { kind: WaitKind.from_code(kind), value })
+}
+
+priv fn WaitKind.from_code(code: i32) -> WaitKind {
+    if code == 1i32 { return .Exit }
+    if code == 2i32 { return .Signal }
+    if code == 3i32 { return .Stopped }
+    if code == 4i32 { return .Continued }
+    .None
+}
+
+/// Make `pgid` own `tty`. Returns 0 or `-errno`.
+pub fn foreground(tty: i32, pgid: i32) -> i32 needs { JobSys } {
+    JobSys.foreground(tty, pgid)
+}
+
+/// Signal the whole process group. Returns 0 or `-errno`.
+pub fn signal(pgid: i32, sig: i32) -> i32 needs { JobSys } {
+    JobSys.signal(pgid, sig)
+}
+
+/// The foreground process group of `tty`, or `-errno`.
+pub fn owner(tty: i32) -> i32 needs { JobSys } {
+    JobSys.owner(tty)
+}
+
+/// A CLOEXEC pipe as `(read, write)`, or errno.
+pub fn pipe() -> Result<(i32, i32), i32> needs { JobSys } {
+    let read_fd: i32 = 0i32
+    let write_fd: i32 = 0i32
+    let fd: i32 = JobSys.pipe(mut write_fd)
+    if fd < 0i32 { return .Err(-fd) }
+    .Ok((fd, write_fd))
+}
+
+/// A CLOEXEC anonymous file, or errno.
+pub fn memfd() -> Result<i32, i32> needs { JobSys } {
+    let fd: i32 = JobSys.memfd()
+    if fd < 0i32 { return .Err(-fd) }
+    .Ok(fd)
+}
+
+/// Change directory through the shim. Returns 0 or `-errno`.
+pub fn chdir(path: str) -> i32 needs { JobSys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(path)
+    buf.push_byte(0u8)
+    JobSys.chdir(buf.view_of())
+}

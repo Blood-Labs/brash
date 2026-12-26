@@ -7,4 +7,28 @@ Package {
     caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
     test_caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
     deps: [Dep { name: "lang" }]
+    test_deps: [Dep { name: "pty", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "brash_job_*",
+            "brash_pipe",
+            "brash_memfd",
+            "brash_chdir",
+            "blood_pty_spawn",
+            "blood_pty_resize",
+            "blood_pty_line_mode",
+            "blood_pty_signal",
+            "blood_pty_try_wait",
+            "blood_pty_reap",
+            "blood_pty_test_pgrp_set_probe",
+        ]
+        linux: Link {
+            c_sources: ["job.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [
+        Batch { name: "shell", include: ["shell/*.blood"], exclude: ["shell/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["shell/*_tests.blood"] }
+    ]
 }
