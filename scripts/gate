@@ -10,6 +10,11 @@
 # at the first failed stage with exit 1; usage errors exit 2.
 set -euo pipefail
 
+# The host default blood is newer than this workspace pin, so blood refuses to
+# run against workspace.blood unless the checkout pin is trusted explicitly.
+# Default to the pinned toolchain; a caller export still wins.
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.22}"
+
 readonly PIN=edaac4917b4f33f7f2b53953348788b79a9b4ba4
 readonly BLOOD_CLONE=/tmp/opencode/blood
 readonly BASELINE_DIR=bench/baselines

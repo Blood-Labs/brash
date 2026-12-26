@@ -9,6 +9,11 @@
 # Exit codes: 0 pass, 1 failed check, 2 usage. Output is ASCII-only.
 set -euo pipefail
 
+# The host default blood is newer than this workspace pin, so blood refuses to
+# build against workspace.blood unless the checkout pin is trusted explicitly.
+# Default to the pinned toolchain; a caller export still wins.
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.22}"
+
 usage() {
   cat <<'EOF'
 Check version-line parity between brash and fish.
