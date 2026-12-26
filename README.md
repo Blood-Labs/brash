@@ -2,22 +2,24 @@
 
 Brash is a fish-compatible interactive shell written in Blood. It exists because copying a command out of an AI terminal session should not mean hand-repairing wrapped lines, box gutters and missing spaces before you can run it. Brash takes that paste, validates it against a real parser, and hands you one correct command, while keeping the fish grammar and quality-of-life features you already rely on.
 
+![Three rows of a command pasted from an AI terminal, gutter-indented, shown beside the one joined command the repair rules produce](assets/social-preview.png)
+
 The name is aesthetic: the grammar is fish, the attitude is bash. If you care about terminal ergonomics, shell startup latency, or a small native shell that can be audited, this repository tracks the work from scaffold to measured baselines.
 
 ## Current status
 
-Milestone M0, local and evidence-first. What exists and is verified:
+Milestone M0, evidence-first. What exists and is verified:
 
 - a minimal probe, `./brash`, that accepts only `-c exit` (silent success) and `--version`, and rejects every other argument shape without executing it;
 - 194 files from the pinned Blood commit `edaac4917b4f33f7f2b53953348788b79a9b4ba4`, re-verifiable byte for byte;
 - a PTY benchmark that measures fish startup and interactive repaint latency in integer nanoseconds as JSON;
-- 1,007 passing Blood tests, including the vendored package suites.
+- 1,056 passing Blood tests, including the vendored package suites.
 
-`capture: unavailable (no rendering surface; the shell is a probe until M1 adds an interactive editor)`.
+There is no screenshot of the shell itself, because there is nothing to capture yet: until M1 adds an interactive editor, `brash` is a probe with no rendering surface. The hero image is composed from the tracked fixture `fixtures/paste/fx-oc-80.txt` and the repair prototype's real output, and the transcripts below are real output, not mock-ups.
 
 Every card, acceptance check, RED/GREEN command and review decision lives in [`plans/brash-m0.md`](plans/brash-m0.md). The wider design, decisions D1–D13, milestones M0–M5, gates G1–G6 and paste rules R1–R10 live in the master plan referenced there.
 
-## Tech Stack And Why Chosen
+## Tech stack and why chosen
 
 | Layer | Evidence in this repo | Why chosen |
 |---|---|---|
@@ -35,14 +37,19 @@ Prerequisites: the pinned Blood toolchain (`blood 0.0.22`), a C compiler for the
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=0.0.22        # keep the pinned compiler if yours is newer
 
 scripts/vendor-blood-pkgs --check      # verify vendored bytes, never installs
 blood check                           # type/effect check
-blood test                            # 1,007 tests
+blood test                            # 1,056 tests
 blood build brash.main -o ./brash     # probe binary
 ./brash -c exit                       # silent success, exit 0
 ./brash --version                     # one line: brash, version m0
 ```
+
+The workspace pins Blood 0.0.22, so a newer local `blood` refuses the pin until `BLOOD_TOOLCHAIN=0.0.22` selects the pinned checkout. With that variable set, `blood check`, `blood test` (1,056 passed, 0 failed) and both builds below run clean.
+
+`scripts/gate` runs the whole M0 gate in order: vendored bytes, probe repeat, version parity, PTY benchmark build, paste fixtures, startup and interactive benchmarks, then baseline validation. It exits 0 only when every stage passes and stops at the first failure. `scripts/e2e` checks that `brash --version` and `fish --version` share the `<name>, version <token>` shape.
 
 `scripts/vendor-blood-pkgs` flags:
 
@@ -93,6 +100,22 @@ probe; otherwise fixture paths are positional arguments.
 ## Roadmap
 
 M0 is scaffold and measurement, and stops before any interactive shell. Later milestones in the master plan add the prompt with ghost suggestions and paste repair (M1), editing depth and completion (M2), the fish grammar executor with job control (M3), smart paste polish (M4), and parity plus installation (M5). Nothing switches a default shell before M5 passes parity.
+
+## Directory listing contract
+
+Run `scripts/check-listings` after building the M0 probe, with `bls` and
+`lsd` on PATH. It checks rejection of interactive commands, then runs both
+external tools against the same fixture. M0 never launches either tool.
+
+[Listing arguments](fixtures/listing.json) define the M1 interactive behavior.
+After a successful directory change to a different path, run the cd argument
+vector once in the new working directory, inheriting the terminal. Substitute
+the fallback executable only when bls is unavailable. Keep the cd status.
+Startup, restoration, failed changes and command substitutions stay silent.
+
+M2 will import the listed Fish abbreviations, including their globs, pipelines
+and quoted watch command. Keep plain ls unchanged. Use the shared executable
+for all formatting. Neither interactive path exists in M0.
 
 ## License
 
