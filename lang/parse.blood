@@ -1,0 +1,904 @@
+/// Fish parser: source bytes to the `lang` AST, plus errors and an `incomplete` flag.
+///
+/// Fish 3.7 is the black-box specification. Accept/reject decisions were read with
+/// `fish --no-config --no-execute`, and the quoted messages are fish's own hints.
+/// Unclosed quotes, `(`/`{`/`[`, escapes and open blocks count as incomplete.
+/// Pure: no system access, and malformed input becomes a `lang.ParseError`, never a
+/// trap, at the byte fish points its caret at.
+namespace lang.parser
+
+/// Word scanning context: what end-of-word bytes belong to the enclosing construct.
+@derive(Copy, std.Eq)
+priv enum Ctx { Top, Paren, Brace, SliceFrom, SliceTo }
+
+/// Where a job list stops.
+@derive(Copy, std.Eq)
+priv enum Until { Top, Block, Cond, Paren }
+
+priv struct Parser { src: str, at: u64, errors: Vec<lang.ParseError>, incomplete: bool }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn is_name(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_word_end(c: u8) -> bool { is_blank(c) || c == '\n' || c == ';' || c == '|' || c == '<' || c == '>' }
+priv fn is_special(c: u8) -> bool { c == '\'' || c == '"' || c == '$' || c == '(' || c == '{' || c == '}' || c == '*' || c == '?' || c == '\\' }
+
+priv fn amp_ends_word(src: str, at: u64) -> bool {
+    if at + 1u64 >= src.len() { return true }
+    let c: u8 = src.byte(at + 1u64)
+    c == '&' || c == '|' || c == '>' || c == '<' || c == ';' || is_word_end(c)
+}
+
+priv fn stops_word(src: str, at: u64, ctx: Ctx) -> bool {
+    let c: u8 = src.byte(at)
+    if is_blank(c) { return ctx != .Brace }
+    if c == '\n' || c == ';' || c == '|' || c == '<' || c == '>' { return true }
+    if c == '&' && amp_ends_word(src, at) { return true }
+    if ctx == .Paren && c == ')' { return true }
+    if ctx == .Brace && (c == ',' || c == '}') { return true }
+    if ctx == .SliceFrom && (c == ']' || (c == '.' && at + 1u64 < src.len() && src.byte(at + 1u64) == '.')) { return true }
+    ctx == .SliceTo && c == ']'
+}
+
+priv fn add_error(mut p: Parser, at: u64, message: str) {
+    p.errors.push(lang.ParseError { at: at, message: message.clone() })
+}
+
+priv fn skip_blank(mut p: Parser) {
+    while p.at < p.src.len() && is_blank(p.src.byte(p.at)) { p.at += 1u64 }
+}
+
+/// Skip a comment at a token boundary. The caller has already skipped blanks.
+priv fn skip_comment(mut p: Parser) {
+    if p.at < p.src.len() && p.src.byte(p.at) == '#' {
+        while p.at < p.src.len() && p.src.byte(p.at) != '\n' { p.at += 1u64 }
+    }
+}
+
+/// Skip `;`, newlines, comments and blanks. Returns whether a separator was crossed.
+priv fn skip_separators(mut p: Parser) -> bool {
+    let crossed: bool = false
+    loop {
+        skip_blank(mut p)
+        if p.at < p.src.len() && p.src.byte(p.at) == '#' { skip_comment(mut p); continue }
+        if p.at < p.src.len() && (p.src.byte(p.at) == ';' || p.src.byte(p.at) == '\n') {
+            p.at += 1u64
+            crossed = true
+            continue
+        }
+        break
+    }
+    crossed
+}
+
+/// Keyword text at `at`, only when the whole plain word is that keyword.
+priv fn keyword_at(p: Parser, ctx: Ctx) -> str {
+    let i: u64 = p.at
+    while i < p.src.len() && p.src.byte(i) >= 'a' && p.src.byte(i) <= 'z' { i += 1u64 }
+    if i == p.at { return "" }
+    if i < p.src.len() && !stops_word(p.src, i, ctx) { return "" }
+    p.src[p.at..i].clone()
+}
+
+priv fn at_keyword(p: Parser, ctx: Ctx, word: str) -> bool { keyword_at(p, ctx) == word }
+
+/// True when `at` begins a redirection rather than a word or a pipe.
+priv fn redirect_at(p: Parser) -> bool {
+    let c: u8 = p.src.byte(p.at)
+    if c == '&' { return p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '>' }
+    if c == '<' { return true }
+    if c == '>' { return p.at + 1u64 >= p.src.len() || p.src.byte(p.at + 1u64) != '|' }
+    if is_digit(c) {
+        let d: u64 = p.at
+        while d < p.src.len() && is_digit(p.src.byte(d)) { d += 1u64 }
+        if d < p.src.len() && p.src.byte(d) == '<' { return true }
+        if d + 1u64 < p.src.len() && p.src.byte(d) == '>' && p.src.byte(d + 1u64) == '|' { return false }
+        return d < p.src.len() && p.src.byte(d) == '>'
+    }
+    false
+}
+
+priv fn text_word(text: str, start: u64, end: u64) -> lang.Word {
+    lang.Word { parts: [.Text { text: text.clone(), quoted: false }], start: start, end: end }
+}
+
+priv fn hex_digit(c: u8) -> u32 {
+    if is_digit(c) { return std.u64.to_u32((c - '0').to_u64()) }
+    if c >= 'a' { return std.u64.to_u32((c - 'a').to_u64()) + 10u32 }
+    std.u64.to_u32((c - 'A').to_u64()) + 10u32
+}
+
+priv fn push_codepoint(mut b: std.bytes.Bytes, cp: u32) {
+    let buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let wrote: u64 = std.bytes.encode_utf8_at(mut buf, 0u64, cp) catch { std.Malformed { .. } => 0u64 }
+    for i in 0..wrote { b.push_byte(buf[i]) }
+}
+
+priv fn bytes_text(move b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b)) }
+
+/// Append non-empty text as a quoted part.
+priv fn flush_text(mut parts: Vec<lang.Part>, move text: std.bytes.Bytes, quoted: bool) {
+    if text.len() > 0u64 { parts.push(.Text { text: bytes_text(move text), quoted: quoted }) }
+}
+
+/// Decode one unquoted backslash escape. Line continuation yields "".
+priv fn decode_escape(src: str, at: u64) -> (u64, str) {
+    let n: u64 = src.len()
+    let c: u8 = src.byte(at + 1u64)
+    if c == '\n' { return (at + 2u64, "") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if c == 'n' || c == 't' || c == 'r' || c == 'e' {
+        out.push_byte(if c == 'n' { '\n' } else if c == 't' { '\t' } else if c == 'r' { '\r' } else { 27u8 })
+        return (at + 2u64, bytes_text(move out))
+    }
+    if c == 'x' || c == 'X' {
+        let j: u64 = at + 2u64
+        let value: u32 = 0u32
+        let digits: u64 = 0u64
+        while j < n && digits < 2u64 && is_hex(src.byte(j)) {
+            value = value * 16u32 + hex_digit(src.byte(j))
+            j += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 { return (at + 2u64, "") }
+        out.push_byte(std.u32.to_u8(value))
+        return (j, bytes_text(move out))
+    }
+    if c == 'u' || c == 'U' {
+        let max: u64 = if c == 'u' { 4u64 } else { 8u64 }
+        let j: u64 = at + 2u64
+        let value: u32 = 0u32
+        let digits: u64 = 0u64
+        while j < n && digits < max && is_hex(src.byte(j)) {
+            value = value * 16u32 + hex_digit(src.byte(j))
+            j += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 { return (at + 2u64, "") }
+        push_codepoint(mut out, value)
+        return (j, bytes_text(move out))
+    }
+    if c == 'c' && at + 2u64 < n && !is_word_end(src.byte(at + 2u64)) {
+        let ch = std.text.decode_char(src, at + 2u64)
+        push_codepoint(mut out, ch.c & 31u32)
+        return (at + 2u64 + ch.len, bytes_text(move out))
+    }
+    if c >= '0' && c <= '7' {
+        let j: u64 = at + 2u64
+        let value: u32 = std.u64.to_u32((c - '0').to_u64())
+        let digits: u64 = 1u64
+        while j < n && digits < 3u64 && src.byte(j) >= '0' && src.byte(j) <= '7' {
+            value = value * 8u32 + std.u64.to_u32((src.byte(j) - '0').to_u64())
+            j += 1u64
+            digits += 1u64
+        }
+        push_codepoint(mut out, value)
+        return (j, bytes_text(move out))
+    }
+    if c == 'c' { return (at + 2u64, "") }
+    let ch = std.text.decode_char(src, at + 1u64)
+    let end: u64 = at + 1u64 + ch.len
+    out.push_str(src[at + 1u64..end].clone())
+    (end, bytes_text(move out))
+}
+
+/// Parse `[...]` slices after a variable or command part.
+priv fn parse_slices(mut p: Parser) -> Vec<lang.Slice> {
+    let out: Vec<lang.Slice> = []
+    while p.at < p.src.len() && p.src.byte(p.at) == '[' {
+        let open: u64 = p.at
+        p.at += 1u64
+        let from: Option<lang.Word> = .None
+        let to: Option<lang.Word> = .None
+        if p.at < p.src.len() && p.src.byte(p.at) == ']' {
+            p.at += 1u64
+            out.push(lang.Slice { from: .None, to: .None, range: false })
+            continue
+        }
+        if p.at < p.src.len() && p.src.byte(p.at) == '.' && p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '.' {
+            p.at += 2u64
+        } else {
+            let w: lang.Word = parse_word(mut p, .SliceFrom)
+            if w.start != w.end { from = .Some(w) }
+            if p.at < p.src.len() && p.src.byte(p.at) == '.' && p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '.' {
+                p.at += 2u64
+            } else {
+                if p.at < p.src.len() && p.src.byte(p.at) == ']' {
+                    p.at += 1u64
+                } else {
+                    add_error(mut p, open, "fish: Unexpected end of string, square brackets do not match")
+                    p.incomplete = true
+                    break
+                }
+                out.push(lang.Slice { from: from, to: .None, range: false })
+                continue
+            }
+        }
+        if p.at < p.src.len() && p.src.byte(p.at) != ']' {
+            let w2: lang.Word = parse_word(mut p, .SliceTo)
+            if w2.start != w2.end { to = .Some(w2) }
+        }
+        if p.at < p.src.len() && p.src.byte(p.at) == ']' {
+            p.at += 1u64
+        } else {
+            add_error(mut p, open, "fish: Unexpected end of string, square brackets do not match")
+            p.incomplete = true
+            break
+        }
+        out.push(lang.Slice { from: from, to: to, range: true })
+    }
+    out
+}
+
+/// Info about the brace that opens at `at`: close, top-level comma, expansion, closed.
+priv fn brace_info(src: str, at: u64) -> (u64, bool, bool, bool) {
+    let depth: u64 = 0u64
+    let comma: bool = false
+    let special: bool = false
+    let i: u64 = at + 1u64
+    let quote: u8 = 0u8
+    while i < src.len() {
+        let c: u8 = src.byte(i)
+        if quote != 0u8 {
+            if c == '\\' && i + 1u64 < src.len() { i += 2u64; continue }
+            if c == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c; special = true; i += 1u64; continue }
+        if c == '\\' {
+            special = true
+            i += if i + 1u64 < src.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        if c == '*' || c == '?' || c == '$' || c == '(' { special = true }
+        if c == '{' { depth += 1u64; i += 1u64; continue }
+        if c == '}' {
+            if depth == 0u64 { return (i, comma, special, true) }
+            depth = depth - 1u64
+            i += 1u64
+            continue
+        }
+        if c == ',' && depth == 0u64 { comma = true }
+        if c == '\n' || c == ';' || c == '|' || c == '<' || c == '>' { return (i, comma, special, false) }
+        i += 1u64
+    }
+    (src.len(), comma, special, false)
+}
+
+/// Parse `{a,b}` items. `p.at` is just past the opening brace.
+priv fn parse_brace(mut p: Parser) -> lang.Part {
+    let items: Vec<lang.Word> = []
+    let after_comma: bool = false
+    loop {
+        skip_blank(mut p)
+        if p.at >= p.src.len() { break }
+        if p.src.byte(p.at) == '}' {
+            if after_comma { items.push(text_word("", p.at, p.at)) }
+            p.at += 1u64
+            break
+        }
+        let before: u64 = p.at
+        let w: lang.Word = parse_word(mut p, .Brace)
+        if w.start == w.end && p.at == before { p.at += 1u64 } else { items.push(w) }
+        skip_blank(mut p)
+        if p.at < p.src.len() && p.src.byte(p.at) == ',' { p.at += 1u64; after_comma = true; continue }
+        if p.at < p.src.len() && p.src.byte(p.at) == '}' { p.at += 1u64; break }
+        break
+    }
+    .Brace { items: items }
+}
+
+/// Parse a quoted run. `quote` is `'` or `"`.
+priv fn parse_quoted(mut p: Parser, quote: u8, mut parts: Vec<lang.Part>) {
+    let open: u64 = p.at
+    p.at += 1u64
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seg: u64 = p.at
+    let closed: bool = false
+    while p.at < p.src.len() {
+        let c: u8 = p.src.byte(p.at)
+        if c == quote { closed = true; break }
+        if c == '\\' && p.at + 1u64 < p.src.len() {
+            let e: u8 = p.src.byte(p.at + 1u64)
+            let escaped: bool = if quote == '\'' { e == '\'' || e == '\\' } else { e == '"' || e == '\\' || e == '$' || e == '\n' }
+            if escaped {
+                if p.at > seg { text.push_str(p.src[seg..p.at].clone()) }
+                let (end, decoded) = decode_escape(p.src, p.at)
+                text.push_str(decoded)
+                p.at = end
+                seg = p.at
+                continue
+            }
+        }
+        if quote == '"' && c == '$' {
+            if p.at > seg { text.push_str(p.src[seg..p.at].clone()) }
+            flush_text(mut parts, move text, true)
+            let fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+            text = fresh
+            if p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '(' {
+                p.at += 1u64
+                parts.push(parse_command(mut p, true))
+            } else {
+                parts.push(parse_dollar(mut p, true))
+            }
+            seg = p.at
+            continue
+        }
+        p.at += 1u64
+    }
+    if p.at > seg { text.push_str(p.src[seg..p.at].clone()) }
+    if text.len() > 0u64 { parts.push(.Text { text: bytes_text(move text), quoted: true }) }
+    else if parts.is_empty() { parts.push(.Text { text: "", quoted: true }) }
+    if closed { p.at += 1u64 } else {
+        add_error(mut p, open, "fish: Unexpected end of string, quotes are not balanced")
+        p.incomplete = true
+    }
+}
+
+/// Parse `$name`, `$$name` and their slices.
+priv fn parse_dollar(mut p: Parser, quoted: bool) -> lang.Part {
+    let start: u64 = p.at
+    let depth: u64 = 1u64
+    p.at += 1u64
+    if p.at < p.src.len() && p.src.byte(p.at) == '$' { depth = 2u64; p.at += 1u64 }
+    if p.at < p.src.len() {
+        let c: u8 = p.src.byte(p.at)
+        if c == '?' {
+            add_error(mut p, p.at, "fish: $$? is not the exit status. In fish, please use $$status.")
+            p.at += 1u64
+            return .Var { name: "?", depth: depth, slices: parse_slices(mut p), quoted: quoted }
+        }
+        if c == '#' {
+            add_error(mut p, p.at, "fish: $$# is not supported. In fish, please use 'count $$argv'.")
+            p.at += 1u64
+            return .Var { name: "#", depth: depth, slices: parse_slices(mut p), quoted: quoted }
+        }
+        if c == '-' {
+            add_error(mut p, p.at, "fish: $$- is not a valid variable in fish.")
+            p.at += 1u64
+            return .Var { name: "-", depth: depth, slices: parse_slices(mut p), quoted: quoted }
+        }
+    }
+    let name_start: u64 = p.at
+    while p.at < p.src.len() && is_name(p.src.byte(p.at)) { p.at += 1u64 }
+    if p.at == name_start {
+        if p.at >= p.src.len() {
+            add_error(mut p, start, "fish: Unexpected end of string, incomplete variable expansion")
+            p.incomplete = true
+        } else {
+            add_error(mut p, start, "fish: Expected a variable name after this $$.")
+        }
+        return .Var { name: "", depth: depth, slices: [], quoted: quoted }
+    }
+    let name: str = p.src[name_start..p.at].clone()
+    .Var { name: name, depth: depth, slices: parse_slices(mut p), quoted: quoted }
+}
+
+/// Parse `(` or `$(` command substitution.
+priv fn parse_command(mut p: Parser, quoted: bool) -> lang.Part {
+    let open: u64 = p.at
+    p.at += 1u64
+    let body: lang.Block = parse_jobs(mut p, .Paren, .Paren)
+    let closed: bool = p.at < p.src.len() && p.src.byte(p.at) == ')'
+    if closed { p.at += 1u64 } else {
+        add_error(mut p, open, "fish: Unexpected end of string, expecting ')'")
+        p.incomplete = true
+    }
+    .Cmd { body: body, slices: parse_slices(mut p), quoted: quoted }
+}
+
+/// Parse one word in the given context. Never traps; bad input becomes an error.
+priv fn parse_word(mut p: Parser, ctx: Ctx) -> lang.Word {
+    let start: u64 = p.at
+    let parts: Vec<lang.Part> = []
+    if p.at < p.src.len() && p.src.byte(p.at) == '~' {
+        p.at += 1u64
+        let user_start: u64 = p.at
+        while p.at < p.src.len() {
+            let c: u8 = p.src.byte(p.at)
+            if is_word_end(c) || c == '/' || c == '~' || c == '$' || c == '\'' || c == '"' || c == '(' || c == ')' || c == '{' || c == '}' || c == '*' || c == '?' { break }
+            p.at += 1u64
+        }
+        parts.push(.Home { user: p.src[user_start..p.at].clone() })
+    }
+    while p.at < p.src.len() && !stops_word(p.src, p.at, ctx) {
+        let c: u8 = p.src.byte(p.at)
+        if c == '\'' || c == '"' {
+            parse_quoted(mut p, c, mut parts)
+            continue
+        }
+        if c == '$' {
+            if p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '(' {
+                p.at += 1u64
+                parts.push(parse_command(mut p, false))
+            } else {
+                parts.push(parse_dollar(mut p, false))
+            }
+            continue
+        }
+        if c == '(' {
+            parts.push(parse_command(mut p, false))
+            continue
+        }
+        if c == '{' {
+            let open: u64 = p.at
+            let (close, comma, special, closed) = brace_info(p.src, p.at)
+            if !closed {
+                add_error(mut p, open, "fish: Unexpected end of string, incomplete parameter expansion")
+                p.incomplete = true
+                p.at = close
+                parts.push(.Text { text: p.src[open..close].clone(), quoted: false })
+                break
+            }
+            if comma || special {
+                p.at += 1u64
+                parts.push(parse_brace(mut p))
+            } else {
+                parts.push(.Text { text: p.src[open..close + 1u64].clone(), quoted: false })
+                p.at = close + 1u64
+            }
+            continue
+        }
+        if c == '}' {
+            add_error(mut p, p.at, "fish: Unexpected '}' for unopened brace expansion")
+            p.at += 1u64
+            continue
+        }
+        if c == '*' || c == '?' {
+            if c == '*' && p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '*' {
+                parts.push(.StarStar)
+                p.at += 2u64
+            } else {
+                parts.push(if c == '*' { .Star } else { .Question })
+                p.at += 1u64
+            }
+            continue
+        }
+        if c == '\\' {
+            if p.at + 1u64 >= p.src.len() {
+                add_error(mut p, p.at, "fish: Unexpected end of string, incomplete escape sequence")
+                p.incomplete = true
+                p.at = p.src.len()
+                break
+            }
+            let (end, decoded) = decode_escape(p.src, p.at)
+            parts.push(.Text { text: decoded, quoted: false })
+            p.at = end
+            continue
+        }
+        let run_start: u64 = p.at
+        while p.at < p.src.len() && !stops_word(p.src, p.at, ctx) && !is_special(p.src.byte(p.at)) {
+            p.at += 1u64
+        }
+        if p.at == run_start { p.at += 1u64; continue }
+        parts.push(.Text { text: p.src[run_start..p.at].clone(), quoted: false })
+    }
+    lang.Word { parts: parts, start: start, end: p.at }
+}
+
+priv fn redirect_target(mut p: Parser, ctx: Ctx) -> Option<lang.Word> {
+    skip_blank(mut p)
+    if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) {
+        add_error(mut p, p.at, "fish: Expected a string, but found end of the input")
+        return .None
+    }
+    let w: lang.Word = parse_word(mut p, ctx)
+    if w.start == w.end {
+        add_error(mut p, p.at, "fish: Expected a string, but found end of the input")
+        return .None
+    }
+    .Some(w)
+}
+
+/// `>&N` or `>&-`: a Dup redirect, or Close for `-`.
+priv fn fd_target(mut p: Parser, fd: i32) -> lang.Redirect {
+    if p.at < p.src.len() && p.src.byte(p.at) == '-' {
+        p.at += 1u64
+        return lang.Redirect { fd: fd, op: .Close, target: .None }
+    }
+    let start: u64 = p.at
+    while p.at < p.src.len() && is_digit(p.src.byte(p.at)) { p.at += 1u64 }
+    if p.at > start {
+        let target: lang.Word = text_word(p.src[start..p.at].clone(), start, p.at)
+        return lang.Redirect { fd: fd, op: .Dup, target: .Some(target) }
+    }
+    add_error(mut p, p.at, "fish: Expected a string, but found end of the input")
+    lang.Redirect { fd: fd, op: .Dup, target: .None }
+}
+
+/// Parse one redirection. Returns two entries for `&>` and `&>>`.
+priv fn parse_redirect(mut p: Parser, ctx: Ctx) -> Vec<lang.Redirect> {
+    let out: Vec<lang.Redirect> = []
+    let fd_prefix: i32 = 1i32
+    let has_prefix: bool = false
+    if is_digit(p.src.byte(p.at)) {
+        let digit_start: u64 = p.at
+        while p.at < p.src.len() && is_digit(p.src.byte(p.at)) { p.at += 1u64 }
+        has_prefix = true
+        let value: u64 = std.num.parse_u64(p.src[digit_start..p.at].clone()) catch {
+            std.Malformed { .. } => 1u64
+            std.Overflow { .. } => 1u64
+        }
+        fd_prefix = std.u64.to_i32(value)
+    }
+    let c: u8 = p.src.byte(p.at)
+    if c == '&' {
+        p.at += 2u64
+        let op: lang.RedirOp = .Write
+        if p.at < p.src.len() && p.src.byte(p.at) == '>' {
+            op = .Append
+            p.at += 1u64
+            if p.at < p.src.len() && p.src.byte(p.at) == '?' { p.at += 1u64 }
+        } else if p.at < p.src.len() && p.src.byte(p.at) == '?' {
+            op = .NoClobber
+            p.at += 1u64
+        }
+        let target: Option<lang.Word> = redirect_target(mut p, ctx)
+        let left: Option<lang.Word> = match target { .Some(w) => .Some(w.clone()), .None => .None }
+        out.push(lang.Redirect { fd: 1i32, op: op, target: left })
+        out.push(lang.Redirect { fd: 2i32, op: op, target: target })
+        return out
+    }
+    if c == '<' {
+        p.at += 1u64
+        let fd: i32 = if has_prefix { fd_prefix } else { 0i32 }
+        if p.at < p.src.len() && p.src.byte(p.at) == '&' {
+            p.at += 1u64
+            out.push(fd_target(mut p, fd))
+            return out
+        }
+        out.push(lang.Redirect { fd: fd, op: .Read, target: redirect_target(mut p, ctx) })
+        return out
+    }
+    let fd: i32 = if has_prefix { fd_prefix } else { 1i32 }
+    p.at += 1u64
+    let op: lang.RedirOp = .Write
+    if p.at < p.src.len() && p.src.byte(p.at) == '>' {
+        op = .Append
+        p.at += 1u64
+        if p.at < p.src.len() && p.src.byte(p.at) == '?' { p.at += 1u64 }
+    } else if p.at < p.src.len() && p.src.byte(p.at) == '?' {
+        op = .NoClobber
+        p.at += 1u64
+    } else if p.at < p.src.len() && p.src.byte(p.at) == '&' {
+        p.at += 1u64
+        out.push(fd_target(mut p, fd))
+        return out
+    }
+    out.push(lang.Redirect { fd: fd, op: op, target: redirect_target(mut p, ctx) })
+    out
+}
+
+/// If a `NAME=value` assignment starts here, return `(equals_offset, name)`.
+priv fn assignment_at(p: Parser) -> (u64, str) {
+    let i: u64 = p.at
+    while i < p.src.len() && is_name(p.src.byte(i)) { i += 1u64 }
+    if i == p.at || i >= p.src.len() || p.src.byte(i) != '=' { return (0u64, "") }
+    (i, p.src[p.at..i].clone())
+}
+
+/// Parse the words, assignments and redirects of a simple command.
+priv fn parse_simple(mut p: Parser, ctx: Ctx) -> (lang.Node, Vec<lang.Redirect>) {
+    let assigns: Vec<lang.Assign> = []
+    let words: Vec<lang.Word> = []
+    let redirects: Vec<lang.Redirect> = []
+    while p.at < p.src.len() {
+        skip_blank(mut p)
+        if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) { break }
+        let op: Option<(u64, lang.PipeFrom)> = pipe_at(p)
+        if !words.is_empty() && op is .Some(_) { break }
+        if redirect_at(p) {
+            let reds: Vec<lang.Redirect> = parse_redirect(mut p, ctx)
+            for r in reds { redirects.push(r.clone()) }
+            continue
+        }
+        if words.is_empty() {
+            let pair: (u64, str) = assignment_at(p)
+            if pair.0 != 0u64 {
+                let name: str = pair.1
+                p.at = pair.0 + 1u64
+                let value: lang.Word = parse_word(mut p, ctx)
+                assigns.push(lang.Assign { name: name, value: value })
+                continue
+            }
+        }
+        let before: u64 = p.at
+        let word: lang.Word = parse_word(mut p, ctx)
+        if word.start == word.end && p.at == before { p.at += 1u64 } else { words.push(word) }
+    }
+    (.Simple { assigns: assigns, words: words }, redirects)
+}
+
+priv fn expect_end(mut p: Parser, ctx: Ctx, open: u64, message: str) {
+    if at_keyword(p, ctx, "end") { p.at += 4u64; return }
+    add_error(mut p, open, message)
+    p.incomplete = true
+}
+
+priv fn parse_begin(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 5u64
+    let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+    expect_end(mut p, ctx, open, "fish: Missing end to balance this begin")
+    .Begin { body: body }
+}
+
+priv fn parse_if(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 2u64
+    let cond: lang.Block = parse_jobs(mut p, .Cond, ctx)
+    let arms: Vec<lang.Arm> = []
+    let other: lang.Block = lang.Block { jobs: [] }
+    loop {
+        let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+        arms.push(lang.Arm { cond: cond, body: body })
+        skip_blank(mut p)
+        if at_keyword(p, ctx, "else") {
+            p.at += 4u64
+            skip_blank(mut p)
+            if at_keyword(p, ctx, "if") {
+                p.at += 2u64
+                cond = parse_jobs(mut p, .Cond, ctx)
+                continue
+            }
+            other = parse_jobs(mut p, .Block, ctx)
+            break
+        }
+        break
+    }
+    expect_end(mut p, ctx, open, "fish: Missing end to balance this if statement")
+    .If { arms: arms, other: other }
+}
+
+priv fn parse_while(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 5u64
+    let cond: lang.Block = parse_jobs(mut p, .Cond, ctx)
+    let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+    expect_end(mut p, ctx, open, "fish: Missing end to balance this while loop")
+    .While { cond: cond, body: body }
+}
+
+priv fn parse_for(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 3u64
+    skip_blank(mut p)
+    let name: str = ""
+    if p.at < p.src.len() && !stops_word(p.src, p.at, ctx) && !at_keyword(p, ctx, "in") {
+        let w: lang.Word = parse_word(mut p, ctx)
+        if !w.parts.is_empty() {
+            name = match w.parts[0] { .Text { text, .. } => text.clone(), _ => p.src[w.start..w.end].clone() }
+        }
+    }
+    skip_blank(mut p)
+    if !at_keyword(p, ctx, "in") {
+        add_error(mut p, p.at, "fish: Expected keyword 'in', but found end of the statement")
+        let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+        expect_end(mut p, ctx, open, "fish: Missing end to balance this for loop")
+        return .For { name: name, items: [], body: body }
+    }
+    p.at += 2u64
+    let items: Vec<lang.Word> = []
+    loop {
+        skip_blank(mut p)
+        if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) { break }
+        let w: lang.Word = parse_word(mut p, ctx)
+        if w.start == w.end { break }
+        items.push(w)
+    }
+    if p.at >= p.src.len() { add_error(mut p, p.at, "fish: Expected end of the statement, but found end of the input") }
+    skip_separators(mut p)
+    let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+    expect_end(mut p, ctx, open, "fish: Missing end to balance this for loop")
+    .For { name: name, items: items, body: body }
+}
+
+priv fn parse_function(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 8u64
+    let header: Vec<lang.Word> = []
+    loop {
+        skip_blank(mut p)
+        if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) { break }
+        let w: lang.Word = parse_word(mut p, ctx)
+        if w.start == w.end { break }
+        header.push(w)
+    }
+    if header.is_empty() { add_error(mut p, open, "fish: Missing function name") }
+    skip_separators(mut p)
+    let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+    expect_end(mut p, ctx, open, "fish: Missing end to balance this function definition")
+    .Function { header: header, body: body, source: "" }
+}
+
+priv fn parse_switch(mut p: Parser, ctx: Ctx) -> lang.Node {
+    let open: u64 = p.at
+    p.at += 6u64
+    skip_blank(mut p)
+    let value: lang.Word = parse_word(mut p, ctx)
+    skip_separators(mut p)
+    let cases: Vec<lang.Case> = []
+    let reported: bool = false
+    if at_keyword(p, ctx, "end") { p.at += 4u64; return .Switch { value: value, cases: cases } }
+    if !at_keyword(p, ctx, "case") {
+        add_error(mut p, open, "fish: Missing end to balance this switch statement")
+        p.incomplete = true
+        reported = true
+        let _prelude: lang.Block = parse_jobs(mut p, .Block, ctx)
+    }
+    while at_keyword(p, ctx, "case") {
+        p.at += 4u64
+        let patterns: Vec<lang.Word> = []
+        loop {
+            skip_blank(mut p)
+            if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) { break }
+            let w: lang.Word = parse_word(mut p, ctx)
+            if w.start == w.end { break }
+            patterns.push(w)
+        }
+        skip_separators(mut p)
+        let body: lang.Block = parse_jobs(mut p, .Block, ctx)
+        cases.push(lang.Case { patterns: patterns, body: body })
+    }
+    if at_keyword(p, ctx, "end") { p.at += 4u64 }
+    else if !reported {
+        add_error(mut p, open, "fish: Missing end to balance this switch statement")
+        p.incomplete = true
+    }
+    .Switch { value: value, cases: cases }
+}
+
+/// Parse one pipeline stage's node.
+priv fn parse_stage(mut p: Parser, ctx: Ctx) -> lang.Stage {
+    let node: lang.Node = lang.Node.Simple { assigns: [], words: [] }
+    let redirects: Vec<lang.Redirect> = []
+    let kw: str = keyword_at(p, ctx)
+    if kw == "begin" { node = parse_begin(mut p, ctx) }
+    else if kw == "if" { node = parse_if(mut p, ctx) }
+    else if kw == "while" { node = parse_while(mut p, ctx) }
+    else if kw == "for" { node = parse_for(mut p, ctx) }
+    else if kw == "switch" { node = parse_switch(mut p, ctx) }
+    else if kw == "function" { node = parse_function(mut p, ctx) }
+    else if kw == "end" {
+        add_error(mut p, p.at, "fish: 'end' outside of a block")
+        p.at += 4u64
+    } else if kw == "else" {
+        add_error(mut p, p.at, "fish: 'else' builtin not inside of if block")
+        p.at += 4u64
+    } else if kw == "case" {
+        add_error(mut p, p.at, "fish: 'case' builtin not inside of switch block")
+        p.at += 4u64
+    } else {
+        let simple: (lang.Node, Vec<lang.Redirect>) = parse_simple(mut p, ctx)
+        node = simple.0
+        redirects = simple.1
+    }
+    loop {
+        skip_blank(mut p)
+        if p.at >= p.src.len() || !redirect_at(p) { break }
+        let reds: Vec<lang.Redirect> = parse_redirect(mut p, ctx)
+        for r in reds { redirects.push(r.clone()) }
+    }
+    lang.Stage { node: node, redirects: redirects, pipe: .Stdout }
+}
+
+/// Operator that ends a stage and feeds the next one, if any.
+priv fn pipe_at(p: Parser) -> Option<(u64, lang.PipeFrom)> {
+    if p.at >= p.src.len() { return .None }
+    let c: u8 = p.src.byte(p.at)
+    if c == '&' && p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '|' { return .Some((2u64, .Both)) }
+    if c == '|' {
+        if p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '|' { return .None }
+        return .Some((1u64, .Stdout))
+    }
+    if c == '>' && p.at + 1u64 < p.src.len() && p.src.byte(p.at + 1u64) == '|' { return .Some((2u64, .Stderr)) }
+    if is_digit(c) {
+        let d: u64 = p.at
+        while d < p.src.len() && is_digit(p.src.byte(d)) { d += 1u64 }
+        if d + 1u64 < p.src.len() && p.src.byte(d) == '>' && p.src.byte(d + 1u64) == '|' { return .Some((d + 2u64 - p.at, .Stderr)) }
+    }
+    .None
+}
+
+/// Parse one job: `not` prefixes, a pipeline, and a background flag.
+priv fn parse_job(mut p: Parser, ctx: Ctx) -> lang.Job {
+    skip_blank(mut p)
+    let negate: bool = false
+    while at_keyword(p, ctx, "not") { negate = !negate; p.at += 3u64; skip_blank(mut p) }
+    if at_keyword(p, ctx, "time") {
+        p.at += 4u64
+        skip_blank(mut p)
+        while at_keyword(p, ctx, "not") { negate = !negate; p.at += 3u64; skip_blank(mut p) }
+    }
+    let stages: Vec<lang.Stage> = []
+    let stage: lang.Stage = parse_stage(mut p, ctx)
+    loop {
+        skip_blank(mut p)
+        let op: Option<(u64, lang.PipeFrom)> = pipe_at(p)
+        if op is .Some(pair) {
+            stage.pipe = pair.1
+            stages.push(stage)
+            p.at += pair.0
+            skip_separators(mut p)
+            if p.at >= p.src.len() || stops_word(p.src, p.at, ctx) {
+                add_error(mut p, p.at, "fish: Expected a command, but found end of the input")
+                break
+            }
+            stage = parse_stage(mut p, ctx)
+            continue
+        }
+        stages.push(stage)
+        break
+    }
+    lang.Job { stages: stages, link: .Always, negate: negate, background: false }
+}
+
+/// Parse a run of jobs until the caller's terminator.
+priv fn parse_jobs(mut p: Parser, until: Until, ctx: Ctx) -> lang.Block {
+    let jobs: Vec<lang.Job> = []
+    skip_separators(mut p)
+    let prev: u64 = p.at
+    while p.at < p.src.len() {
+        if until != .Top && until != .Paren {
+            let kw: str = keyword_at(p, ctx)
+            if kw == "end" || kw == "else" || kw == "case" { break }
+        }
+        if until == .Paren && p.src.byte(p.at) == ')' { break }
+        if at_keyword(p, ctx, "and") || at_keyword(p, ctx, "or") { p.at += 3u64; skip_blank(mut p) }
+        let job: lang.Job = parse_job(mut p, ctx)
+        skip_blank(mut p)
+        let link: lang.Link = .Always
+        let more: bool = false
+        if p.at + 1u64 < p.src.len() && p.src.byte(p.at) == '&' && p.src.byte(p.at + 1u64) == '&' {
+            link = .And
+            p.at += 2u64
+            more = true
+        } else if p.at + 1u64 < p.src.len() && p.src.byte(p.at) == '|' && p.src.byte(p.at + 1u64) == '|' {
+            link = .Or
+            p.at += 2u64
+            more = true
+        } else if p.at < p.src.len() && p.src.byte(p.at) == '&' && amp_ends_word(p.src, p.at) {
+            job.background = true
+            p.at += 1u64
+            skip_separators(mut p)
+            more = p.at < p.src.len() && !stops_word(p.src, p.at, ctx) && !at_keyword(p, ctx, "end") && !at_keyword(p, ctx, "else") && !at_keyword(p, ctx, "case") && !at_keyword(p, ctx, "and") && !at_keyword(p, ctx, "or")
+        } else {
+            skip_separators(mut p)
+            if at_keyword(p, ctx, "and") || at_keyword(p, ctx, "or") {
+                link = if at_keyword(p, ctx, "and") { .And } else { .Or }
+                p.at += 3u64
+                skip_blank(mut p)
+                more = true
+            } else if until == .Cond {
+                job.link = .Always
+                jobs.push(job)
+                break
+            }
+        }
+        job.link = link
+        jobs.push(job)
+        if more {
+            if p.at >= p.src.len() {
+                add_error(mut p, p.at, "fish: Expected a command, but found end of the input")
+                break
+            }
+            prev = p.at
+            continue
+        }
+        if p.at >= p.src.len() { break }
+        if until == .Paren && p.src.byte(p.at) == ')' { break }
+        skip_separators(mut p)
+        if p.at == prev { p.at += 1u64 }
+        prev = p.at
+    }
+    lang.Block { jobs: jobs }
+}
+
+/// Parse fish source into the frozen `lang` contract. See the module comment.
+pub fn parse(src: str) -> lang.Parsed {
+    let p: Parser = Parser { src: src.clone(), at: 0u64, errors: [], incomplete: false }
+    let block: lang.Block = parse_jobs(mut p, .Top, .Top)
+    lang.Parsed { block: block, errors: p.errors, incomplete: p.incomplete }
+}

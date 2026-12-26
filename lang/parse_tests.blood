@@ -1,11 +1,979 @@
-/// Temporary contract tests for the `lang.parse` Phase 0 stub. The `parser` card
-/// owns this file and replaces the stub assertion with parser behavior tests.
+/// Behavior tests for `lang.parse`, the fish parser every later card runs.
+///
+/// Fish 3.7 is the reference: the accept/reject cases below were checked with
+/// `fish --no-config --no-execute`, and the hint text is copied from fish's own
+/// output. Word spans are half-open byte offsets into the source.
 namespace lang.parse_tests
 
-test "parse stub reports the feature as unimplemented instead of trapping" {
-    let parsed: lang.Parsed = lang.parse("echo hi")
-    assert parsed.block.jobs.is_empty()
-    assert !parsed.incomplete
-    assert parsed.errors.len() == 1u64
-    assert parsed.errors[0].message.contains("not supported")
+priv fn parsed(src: str) -> lang.Parsed {
+    lang.parse(src)
+}
+
+priv fn node_at(src: str, job: u64, stage: u64) -> lang.Node {
+    parsed(src).block.jobs[job].stages[stage].node.clone()
+}
+
+priv fn simple_words(src: str) -> Vec<lang.Word> {
+    match node_at(src, 0u64, 0u64) {
+        .Simple { words, .. } => words,
+        _ => [],
+    }
+}
+
+priv fn simple_assigns(src: str) -> Vec<lang.Assign> {
+    match node_at(src, 0u64, 0u64) {
+        .Simple { assigns, .. } => assigns,
+        _ => [],
+    }
+}
+
+/// Parts of the first argument word (the word after the command name).
+priv fn first_parts(src: str) -> Vec<lang.Part> {
+    simple_words(src)[1].parts.clone()
+}
+
+priv fn text_of(part: lang.Part) -> str {
+    match part {
+        .Text { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn var_of(part: lang.Part) -> (str, u64, Vec<lang.Slice>, bool) {
+    match part {
+        .Var { name, depth, slices, quoted } => (name.clone(), depth, slices.clone(), quoted),
+        _ => ("", 0u64, [], false),
+    }
+}
+test "empty source is an empty complete block" {
+    let p: lang.Parsed = parsed("")
+    assert p.block.jobs.is_empty()
+    assert p.errors.is_empty()
+    assert !p.incomplete
+}
+test "blanks, comments and separators alone do not make jobs" {
+    assert parsed("  \t\n# a comment\n ; \n").block.jobs.is_empty()
+}
+test "a simple command is words with source spans" {
+    let words: Vec<lang.Word> = simple_words("echo hi")
+    assert words.len() == 2u64
+    assert text_of(words[0].parts[0]) == "echo"
+    assert words[0].start == 0u64 && words[0].end == 4u64
+    assert words[1].start == 5u64 && words[1].end == 7u64
+}
+test "single quotes keep text and semicolons together" {
+    let words: Vec<lang.Word> = simple_words("echo 'a b;c'")
+    assert words.len() == 2u64
+    assert text_of(words[1].parts[0]) == "a b;c"
+    assert match words[1].parts[0] { .Text { quoted, .. } => quoted, _ => false }
+}
+test "double quotes keep a semicolon inside one word" {
+    assert simple_words("echo \"semi;colon\"").len() == 2u64
+}
+test "a variable inside double quotes is quoted" {
+    let parts: Vec<lang.Part> = first_parts("echo \"a$$b\"")
+    assert parts.len() == 2u64
+    assert text_of(parts[0]) == "a"
+    let v: (str, u64, Vec<lang.Slice>, bool) = var_of(parts[1])
+    assert v.0 == "b" && v.1 == 1u64 && v.3
+}
+test "a plain variable carries its name and depth" {
+    let v: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$HOME")[0])
+    assert v.0 == "HOME" && v.1 == 1u64 && !v.3
+    let d: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$$$HOME")[0])
+    assert d.0 == "HOME" && d.1 == 2u64
+}
+test "index slices and ranges keep both ends" {
+    let i: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$a[2]")[0])
+    assert i.2.len() == 1u64 && !i.2[0].range
+    assert match i.2[0].from { .Some(w) => text_of(w.parts[0]) == "2", .None => false }
+    let r: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$a[2..3]")[0])
+    assert r.2.len() == 1u64 && r.2[0].range
+    assert r.2[0].from is .Some(_) && r.2[0].to is .Some(_)
+    let open: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$a[1..]")[0])
+    assert open.2[0].range && open.2[0].to is .None
+    let start: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$a[..2]")[0])
+    assert start.2[0].range && start.2[0].from is .None
+}
+test "several slices chain" {
+    let m: (str, u64, Vec<lang.Slice>, bool) = var_of(first_parts("echo $$a[1][2]")[0])
+    assert m.2.len() == 2u64
+}
+test "command substitution becomes a Cmd part with a block" {
+    let parts: Vec<lang.Part> = first_parts("echo (echo nested)")
+    assert parts.len() == 1u64
+    let jobs: Vec<lang.Job> = match parts[0] {
+        .Cmd { body, .. } => body.jobs,
+        _ => [],
+    }
+    assert jobs.len() == 1u64
+}
+test "text, command and text share one word" {
+    let parts: Vec<lang.Part> = first_parts("echo pre(echo mid)post")
+    assert parts.len() == 3u64
+    assert text_of(parts[0]) == "pre"
+    assert parts[1] is .Cmd { .. }
+    assert text_of(parts[2]) == "post"
+}
+test "brace expansion splits into items" {
+    let parts: Vec<lang.Part> = first_parts("echo {a,b}")
+    assert parts.len() == 1u64
+    let items: Vec<lang.Word> = match parts[0] {
+        .Brace { items, .. } => items,
+        _ => [],
+    }
+    assert items.len() == 2u64
+    assert text_of(items[0].parts[0]) == "a"
+}
+test "a brace with no comma or expansion stays literal" {
+    assert text_of(first_parts("echo {abc}")[0]) == "{abc}"
+}
+test "glob bytes become Star, StarStar and Question" {
+    let parts: Vec<lang.Part> = first_parts("echo a*b?**")
+    assert parts.len() == 5u64
+    assert parts[1] is .Star
+    assert parts[3] is .Question
+    assert parts[4] is .StarStar
+}
+test "a leading tilde is Home, elsewhere it is text" {
+    let h: Vec<lang.Part> = first_parts("echo ~root/x")
+    assert match h[0] { .Home { user } => user == "root", _ => false }
+    assert text_of(h[1]) == "/x"
+    assert text_of(first_parts("echo a~b")[0]) == "a~b"
+}
+test "a pipeline records each stage and pipe source" {
+    let job: lang.Job = parsed("echo a | cat | wc").block.jobs[0].clone()
+    assert job.stages.len() == 3u64
+    assert job.stages[0].pipe is .Stdout
+    assert job.stages[1].pipe is .Stdout
+}
+test "2>| and &| choose the stream feeding the next stage" {
+    let to_err: lang.Job = parsed("echo a 2>| cat").block.jobs[0].clone()
+    assert to_err.stages.len() == 2u64 && to_err.stages[0].pipe is .Stderr
+    let both: lang.Job = parsed("echo a &| cat").block.jobs[0].clone()
+    assert both.stages.len() == 2u64 && both.stages[0].pipe is .Both
+}
+test "redirects get fd, operator and target" {
+    let stage: lang.Stage = parsed("echo hi > f").block.jobs[0].stages[0].clone()
+    assert stage.redirects.len() == 1u64
+    assert stage.redirects[0].fd == 1i32 && stage.redirects[0].op is .Write
+    let t: Option<lang.Word> = stage.redirects[0].target.clone()
+    assert match t { .Some(w) => text_of(w.parts[0]) == "f", .None => false }
+}
+test "2>, >>, >?, 2>&1 and >&- cover the operators" {
+    let two: lang.Stage = parsed("echo hi 2> err").block.jobs[0].stages[0].clone()
+    assert two.redirects[0].fd == 2i32 && two.redirects[0].op is .Write
+    let app: lang.Stage = parsed("echo hi >> log").block.jobs[0].stages[0].clone()
+    assert app.redirects[0].op is .Append
+    let noc: lang.Stage = parsed("echo hi >? log").block.jobs[0].stages[0].clone()
+    assert noc.redirects[0].op is .NoClobber
+    let dup: lang.Stage = parsed("echo hi 2>&1").block.jobs[0].stages[0].clone()
+    assert dup.redirects[0].fd == 2i32 && dup.redirects[0].op is .Dup
+    assert match dup.redirects[0].target.clone() { .Some(w) => text_of(w.parts[0]) == "1", .None => false }
+    let close: lang.Stage = parsed("echo hi >&-").block.jobs[0].stages[0].clone()
+    assert close.redirects[0].op is .Close && close.redirects[0].target is .None
+}
+test "read redirects default to fd 0 and &> lowers to two writes" {
+    let read: lang.Stage = parsed("cat < in").block.jobs[0].stages[0].clone()
+    assert read.redirects[0].fd == 0i32 && read.redirects[0].op is .Read
+    let both: lang.Stage = parsed("echo hi &> out").block.jobs[0].stages[0].clone()
+    assert both.redirects.len() == 2u64
+    assert both.redirects[0].fd == 1i32 && both.redirects[1].fd == 2i32
+}
+test "a redirect target can start immediately after the operator" {
+    let stage: lang.Stage = parsed("printf x >$$HOME/f").block.jobs[0].stages[0].clone()
+    assert stage.redirects.len() == 1u64
+    assert match stage.redirects[0].target.clone() { .Some(w) => w.parts[0] is .Var { .. }, .None => false }
+}
+test "VAR=value prefixes become assignments" {
+    let a: Vec<lang.Assign> = simple_assigns("VAR=x echo hi")
+    assert a.len() == 1u64 && a[0].name == "VAR"
+    assert text_of(a[0].value.parts[0]) == "x"
+    let more: Vec<lang.Assign> = simple_assigns("A=1 B=2 cmd")
+    assert more.len() == 2u64 && more[1].name == "B"
+}
+test "&& and || link jobs; & backgrounds one" {
+    let ands: lang.Block = parsed("echo a && echo b").block
+    assert ands.jobs.len() == 2u64 && ands.jobs[0].link is .And
+    let ors: lang.Block = parsed("echo a || echo b").block
+    assert ors.jobs.len() == 2u64 && ors.jobs[0].link is .Or
+    assert parsed("echo a &").block.jobs[0].background
+}
+test "not negates a job" {
+    assert parsed("not true").block.jobs[0].negate
+    assert !parsed("not not true").block.jobs[0].negate
+}
+test "begin and if parse block bodies" {
+    let begin: Vec<lang.Job> = match node_at("begin; echo hi; end", 0u64, 0u64) {
+        .Begin { body } => body.jobs,
+        _ => [],
+    }
+    assert begin.len() == 1u64
+    let arms: Vec<lang.Arm> = match node_at("if true; echo yes; else; echo no; end", 0u64, 0u64) {
+        .If { arms, .. } => arms,
+        _ => [],
+    }
+    assert arms.len() == 1u64
+    let two: Vec<lang.Arm> = match node_at("if false; echo a; else if true; echo b; end", 0u64, 0u64) {
+        .If { arms, .. } => arms,
+        _ => [],
+    }
+    assert two.len() == 2u64
+}
+test "while, for and switch carry their parts" {
+    assert node_at("while false; echo never; end", 0u64, 0u64) is .While { .. }
+    let f: Vec<lang.Word> = match node_at("for i in 1 2 3; echo $$i; end", 0u64, 0u64) {
+        .For { name, items, body } => {
+            assert name == "i"
+            assert body.jobs.len() == 1u64
+            items
+        }
+        _ => [],
+    }
+    assert f.len() == 3u64
+    let cases: Vec<lang.Case> = match node_at("switch apple; case apple; echo fruit; case bear; echo animal; end", 0u64, 0u64) {
+        .Switch { cases, .. } => cases,
+        _ => [],
+    }
+    assert cases.len() == 2u64 && cases[1].patterns.len() == 1u64
+}
+test "function header and body parse, including nesting" {
+    let header: Vec<lang.Word> = match node_at("function greet; echo hello; end", 0u64, 0u64) {
+        .Function { header, .. } => header,
+        _ => [],
+    }
+    assert header.len() == 1u64 && text_of(header[0].parts[0]) == "greet"
+    let outer: Vec<lang.Job> = match node_at("function nested; function inner; echo x; end; inner; end", 0u64, 0u64) {
+        .Function { body, .. } => body.jobs,
+        _ => [],
+    }
+    assert outer.len() == 2u64
+}
+test "$$? is rejected with fish's own hint" {
+    let p: lang.Parsed = parsed("echo $$?")
+    assert !p.incomplete
+    assert p.errors.len() == 1u64
+    assert p.errors[0].message.contains("not the exit status")
+    assert p.errors[0].message.contains("$$status")
+    assert p.errors[0].message.contains("In fish")
+}
+test "$$# and $$- are rejected with fish's hints" {
+    let hash: lang.Parsed = parsed("echo $$#argv")
+    assert hash.errors.len() == 1u64 && hash.errors[0].message.contains("count $$argv")
+    let dash: lang.Parsed = parsed("echo $$-x")
+    assert dash.errors.len() == 1u64 && dash.errors[0].message.contains("not a valid variable")
+}
+test "an unclosed quote is incomplete" {
+    let p: lang.Parsed = parsed("echo \"abc")
+    assert p.incomplete
+    assert p.errors.len() == 1u64
+    assert p.errors[0].message.contains("quotes are not balanced")
+}
+test "an unclosed command substitution is incomplete" {
+    let p: lang.Parsed = parsed("echo (echo hi")
+    assert p.incomplete && p.errors[0].message.contains("expecting ')'")
+}
+test "an unclosed block is incomplete with fish's missing-end hint" {
+    let p: lang.Parsed = parsed("begin; echo hi")
+    assert p.incomplete
+    assert p.errors[0].message.contains("Missing end to balance this begin")
+}
+test "for ...; do without end is incomplete" {
+    let p: lang.Parsed = parsed("for x in 1 2; do")
+    assert p.incomplete
+    assert p.errors[0].message.contains("Missing end to balance this for loop")
+}
+test "a complete for ...; do ...; end is accepted, as fish --no-execute accepts it" {
+    let p: lang.Parsed = parsed("for x in 1 2; do echo $$x; end")
+    assert p.errors.is_empty() && !p.incomplete
+
+}
+test "a bare number is a command word, not a parse error" {
+    let words: Vec<lang.Word> = simple_words("0")
+    assert words.len() == 1u64 && text_of(words[0].parts[0]) == "0"
+}
+test "a stray end is rejected outside a block" {
+    let p: lang.Parsed = parsed("end")
+    assert !p.errors.is_empty()
+    assert p.errors[0].message.contains("outside of a block")
+}
+test "a redirect with no target is rejected" {
+    let p: lang.Parsed = parsed("echo hi >")
+    assert p.errors.len() == 1u64
+    assert p.errors[0].message.contains("Expected a string")
+}
+test "fish --no-execute accepts all of these, so parse does too" {
+    let ok: Vec<str> = [
+        "echo hi;",
+        "echo hi &",
+        "and echo hi",
+        "or false",
+        "not not false",
+        "time echo hi",
+        "VAR= echo hi",
+        "echo $$a[]",
+        "echo $$a[1..2][3]",
+        "echo {$$a}",
+        "echo {a,\"b,c\"}",
+        "echo {}",
+        "echo \"\"",
+        "echo x=1",
+        "begin; end > /tmp/x",
+        "switch x; end",
+        "switch x; case; echo; end",
+        "function f -d desc; echo; end",
+        "for x in ; end",
+        "echo a&echo",
+        "echo $$(echo hi)",
+        "echo (echo hi)[1]",
+    ]
+    for src in ok {
+        let p: lang.Parsed = parsed(src)
+        assert p.errors.is_empty()
+        assert !p.incomplete
+    }
+}
+test "fish rejects these, so parse reports an error" {
+    let bad: Vec<str> = [
+        "echo hi |",
+        "echo hi &&",
+        "echo hi ||",
+        "if true",
+        "for x in",
+        "for x; end",
+        "echo $$a[",
+        "echo $$",
+        "echo {a,b",
+        "echo (echo hi",
+        "echo \"abc",
+    ]
+    for src in bad {
+        let p: lang.Parsed = parsed(src)
+        assert !p.errors.is_empty()
+    }
+}
+
+/// Frozen `core.txt`, read as input only: every snippet fish accepts must parse.
+priv const CONFORMANCE_CORE: str = r#"set -l x hello; echo $x
+
+%%
+set -g y world; echo $y
+
+%%
+set -l a 1 2 3; echo $a
+
+%%
+set -l a 1 2 3; echo $a[2]
+
+%%
+set -l a 1 2 3; echo $a[2..3]
+
+%%
+set -l a 1 2 3; echo $a[-1]
+
+%%
+set -l a 1 2 3; set -e a[2]; echo $a
+
+%%
+set -l a 1 2 3; set a[2] 9; echo $a
+
+%%
+set -l a 1 2 3; set -a a 4 5; echo $a
+
+%%
+set -l a 1 2 3; set -p a 0; echo $a
+
+%%
+set -l x; echo "x=[$x]"
+
+%%
+set -l x abc; set -e x; echo "x=[$x]"
+
+%%
+set -q PATH; echo $status
+
+%%
+set -q NOPE_NOT_SET; echo $status
+
+%%
+set -lx FOO bar; echo $FOO
+
+%%
+echo a b c
+
+%%
+echo -n hi; echo there
+
+%%
+printf '%s-%s\n' a b
+
+%%
+printf '%d\n' 42
+
+%%
+printf '%05d\n' 42
+
+%%
+printf '%s\n' one two
+
+%%
+printf '%.2f\n' 3.14159
+
+%%
+count a b c
+
+%%
+count
+
+%%
+count (printf 'a\nb\n')
+
+%%
+contains b a b c; echo $status
+
+%%
+contains z a b c; echo $status
+
+%%
+contains -i b a b c
+
+%%
+test -n abc; echo $status
+
+%%
+test -z ''; echo $status
+
+%%
+test 3 -gt 2; echo $status
+
+%%
+test a = a; echo $status
+
+%%
+test -e /; echo $status
+
+%%
+[ -d /tmp ]; echo $status
+
+%%
+[ 1 -lt 2 ]; echo $status
+
+%%
+cd /; pwd
+
+%%
+cd /tmp; pwd
+
+%%
+cd /nope_nope; echo $status
+
+%%
+pwd
+
+%%
+command echo builtin-echo
+
+%%
+builtin echo hi
+
+%%
+type echo
+
+%%
+eval 'set -l z 5; echo $z'
+
+%%
+printf 'echo sourced\n' >$HOME/lang.fish; source $HOME/lang.fish
+
+%%
+read; echo $status
+
+%%
+umask
+
+%%
+ulimit -n
+
+%%
+exec echo replaced
+
+%%
+echo $argv
+
+%%
+set -l x abc; echo (string length $x)
+
+%%
+exit 7
+
+%%
+true; echo $status
+"#
+
+/// Frozen `flow.txt`, read as input only: every snippet fish accepts must parse.
+priv const CONFORMANCE_FLOW: str = r#"echo start
+
+%%
+true; echo ok
+
+%%
+false; echo after
+
+%%
+true; and echo yes
+
+%%
+false; and echo no
+
+%%
+true; or echo no
+
+%%
+false; or echo yes
+
+%%
+test -e /; and echo path-exists
+
+%%
+test -e /nope_missing; or echo path-absent
+
+%%
+not true; echo $status
+
+%%
+not false; echo $status
+
+%%
+echo $status
+
+%%
+false; echo $status
+
+%%
+if true; echo yes; end
+
+%%
+if false; echo yes; else; echo no; end
+
+%%
+if false; echo a; else if true; echo b; end
+
+%%
+set -l x 3; if test $x -gt 2; echo big; end
+
+%%
+for i in 1 2 3; echo $i; end
+
+%%
+for i in (seq 3); echo item $i; end
+
+%%
+set -l s 0; for i in 1 2 3 4; set s (math $s + $i); end; echo $s
+
+%%
+while false; echo never; end; echo done
+
+%%
+set -l n 0; while test $n -lt 3; echo $n; set n (math $n + 1); end
+
+%%
+switch apple; case apple; echo fruit; case bear; echo animal; end
+
+%%
+switch z; case a b; echo ab; case '*'; echo other; end
+
+%%
+function greet; echo hello; end; greet
+
+%%
+function add; math $argv[1] + $argv[2]; end; add 2 5
+
+%%
+function countargs; count $argv; end; countargs a b c
+
+%%
+function early; return 3; end; early; echo $status
+
+%%
+begin; echo block; end
+
+%%
+echo (echo nested)
+
+%%
+echo (string upper (echo abc))
+
+%%
+echo pre(echo mid)post
+
+%%
+for i in 1 2; if test $i -eq 2; echo two; end; end
+
+%%
+set -l x 0; while test $x -lt 2; set x (math $x + 1); if test $x -eq 2; echo reached; end; end
+
+%%
+if test -d /; echo root; end
+
+%%
+echo "semi;colon"
+
+%%
+function nested; function inner; echo inner; end; inner; end; nested
+
+%%
+set -l list a b c; for x in $list; echo $x; end
+"#
+
+/// Frozen `helpers.txt`, read as input only: every snippet fish accepts must parse.
+priv const CONFORMANCE_HELPERS: str = r#"_ hello
+
+%%
+echo (_ hello)
+
+%%
+_ 'a b'
+
+%%
+set_color --print red
+
+%%
+set_color -p blue
+
+%%
+isatty; echo $status
+
+%%
+fish_vi_key_bindings; echo $status
+
+%%
+mkdir -p $HOME/p1; fish_add_path $HOME/p1; contains $HOME/p1 $PATH; echo $status
+
+%%
+mkdir -p $HOME/p2; fish_add_path --prepend $HOME/p2; contains $HOME/p2 $PATH; echo $status
+
+%%
+echo (count $history)
+
+%%
+set -q fish_pid; echo $status
+
+%%
+echo (count $fish_pid)
+
+%%
+status is-interactive; echo $status
+
+%%
+status is-login; echo $status
+
+%%
+echo "greeting=[$fish_greeting]"
+
+%%
+echo $SHLVL
+
+%%
+abbr -a gco 'git checkout'; abbr --show
+
+%%
+abbr --show
+
+%%
+history; echo $status
+
+%%
+type -q echo; echo $status
+
+%%
+dirs
+"#
+
+/// Frozen `pipe.txt`, read as input only: every snippet fish accepts must parse.
+priv const CONFORMANCE_PIPE: str = r#"echo hello | cat
+
+%%
+echo hello | string upper
+
+%%
+printf 'a\nb\nc\n' | wc -l
+
+%%
+printf 'b\na\n' | sort
+
+%%
+echo alpha beta | string split ' '
+
+%%
+echo alpha beta | string split ' ' | string upper
+
+%%
+echo abc | string sub -l 2
+
+%%
+echo abcdef | string sub -s 2 -l 2
+
+%%
+false | true; echo $pipestatus
+
+%%
+true | false | true; echo $pipestatus
+
+%%
+echo hi | count
+
+%%
+printf 'x\ny\n' | count
+
+%%
+echo hi | grep hi
+
+%%
+echo hi | grep nope; echo $status
+
+%%
+echo hi | head -n 1
+
+%%
+printf '1\n2\n3\n' | tail -n 1
+
+%%
+printf 'a b\nc d\n' | string split -n ' '
+
+%%
+printf 'a\nb\nc\n' | string join ','
+
+%%
+echo hello | string replace l L
+
+%%
+echo abc | string length
+
+%%
+echo 'a,b,c' | string split ','
+
+%%
+echo hi | string match 'h*'
+
+%%
+echo hi | string match -r 'h(.)'
+
+%%
+echo hi | string escape
+
+%%
+echo 'a b' | string escape
+
+%%
+echo abc | string replace -a a A
+
+%%
+printf 'a\n\nb\n' | string match -v '' 
+
+%%
+echo '  hi  ' | string trim
+
+%%
+echo hi | cat | cat
+
+%%
+printf 'a\nb\n' | string collect
+"#
+
+/// Frozen `text.txt`, read as input only: every snippet fish accepts must parse.
+priv const CONFORMANCE_TEXT: str = r#"string length abc
+
+%%
+string length 'a b c'
+
+%%
+string sub -s 2 -l 3 abcdef
+
+%%
+string sub -s -2 abcdef
+
+%%
+string sub -e 3 abcdef
+
+%%
+string upper 'Hello World'
+
+%%
+string lower 'Hello World'
+
+%%
+string split ',' 'a,b,c'
+
+%%
+string split -n ',' ',a,,b,'
+
+%%
+string join ':' a b c
+
+%%
+string join '' a b
+
+%%
+string join ',' a
+
+%%
+string replace a A banana
+
+%%
+string replace -a a A banana
+
+%%
+string replace -r 'a' 'A' banana
+
+%%
+string replace -a -r 'a' 'A' banana
+
+%%
+string match 'b*' banana
+
+%%
+string match -r '^b' banana
+
+%%
+string match -r -g 'a' banana
+
+%%
+string match -v 'z*' abc
+
+%%
+string trim '  hi  '
+
+%%
+string trim -l '  hi  '
+
+%%
+string trim -r '  hi  '
+
+%%
+string repeat -n 3 ab
+
+%%
+string escape 'a b'
+
+%%
+string escape "it's"
+
+%%
+printf 'a\nb\n' | string collect
+
+%%
+string pad -w 6 abc
+
+%%
+string pad -w 6 -c . abc
+
+%%
+string pad -w 6 -r abc
+
+%%
+string sub --start 2 --length 1 abc
+
+%%
+string replace --all a A banana
+
+%%
+string match --regex '^b' banana
+
+%%
+math 2 + 3
+
+%%
+math '2 * 3'
+
+%%
+math 7 / 2
+
+%%
+math -s 0 7 / 2
+
+%%
+math 'sqrt(9)'
+
+%%
+math 'max(2, 7)'
+
+%%
+math -s 2 '1 / 3'
+
+%%
+math '2 ^ 10'
+
+%%
+math 'abs(-4)'
+
+%%
+math 'floor(2.9)'
+
+%%
+math 'ceil(2.1)'
+
+%%
+math 'min(5, 3)'
+
+%%
+path basename /a/b/c.txt
+
+%%
+path dirname /a/b/c.txt
+
+%%
+path extension /a/b/c.txt
+
+%%
+path normalize /a/b/../c
+
+%%
+path resolve /tmp
+
+%%
+path basename a/b/
+
+%%
+path extension a/b.tar.gz
+
+%%
+path dirname /
+
+%%
+path normalize ./a//b
+
+%%
+path resolve .
+
+%%
+path basename /a/b/
+
+%%
+path dirname a/b/c.txt
+
+%%
+path extension /a/b/archive.tar.gz
+
+%%
+path normalize /a//b/./c
+"#
+
+test "all 200 conformance snippets parse like fish --no-execute accepts them" {
+    let groups: Vec<str> = [CONFORMANCE_CORE, CONFORMANCE_FLOW, CONFORMANCE_HELPERS, CONFORMANCE_PIPE, CONFORMANCE_TEXT]
+    let total: u64 = 0u64
+    for group in groups {
+        let snippets: Vec<str> = group.split("\n%%\n")
+        for snippet in snippets {
+            let src: str = snippet.trim()
+            if src.is_empty() {
+                continue
+            }
+            let p: lang.Parsed = lang.parse(src)
+            assert p.errors.is_empty()
+            assert !p.incomplete
+            assert !p.block.jobs.is_empty()
+            total += 1u64
+        }
+    }
+    assert total == 200u64
 }

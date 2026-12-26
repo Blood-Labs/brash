@@ -1,9 +1,8 @@
 /// Fish grammar contract: the parse tree every later card builds against.
 ///
-/// `parse` and `tokens` are Phase 0 stubs. The `lexer` card replaces the `tokens`
-/// body and the `parser` card replaces the `parse` body; both edit this file because
-/// the contract's function declarations live here. Signatures and types are frozen:
-/// change them here and in `plans/fish-parity.md` together.
+/// `parse` delegates to `lang.parser` and `tokens` to `lang.lex`; both declarations
+/// live here because this file is the frozen contract later cards import. Signatures
+/// and types are frozen: change them here and in `plans/fish-parity.md` together.
 namespace lang
 
 /// One piece of a word. `quoted` marks a part that literal-expands no globs or
@@ -130,12 +129,10 @@ pub struct Parsed {
     pub incomplete: bool,
 }
 
-/// Parse fish source into a block. Phase 0 stub: reports the feature as
-/// unimplemented. The `parser` card replaces this body.
+/// Parse fish source into a block. The implementation lives in `lang.parser`;
+/// this declaration keeps the frozen `lang.parse` name every later card imports.
 pub fn parse(src: str) -> Parsed {
-    let error: ParseError = ParseError { at: src.len(), message: "brash: lang.parse is not supported" }
-    let errors: Vec<ParseError> = [error]
-    Parsed { block: Block { jobs: [] }, errors: errors, incomplete: false }
+    lang.parser.parse(src)
 }
 
 /// Every token class the highlighter and completer need.
