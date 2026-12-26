@@ -10,7 +10,8 @@ Turn `tools/repair-prototype.py` from a heuristic command joiner into a safe pas
 
 ## Progress and evidence
 
-Accepted on `night/2026-12-25-paste-gauntlet`; this worktree starts at `81aa4e0`.
+Accepted on `night/2026-12-25-paste-gauntlet`; early worktrees started at
+`81aa4e0`, and the final wrap worktree starts at `291f077`.
 
 | Card | Accepted commit | Gauntlet score |
 |---|---|---|
@@ -24,7 +25,7 @@ Accepted on `night/2026-12-25-paste-gauntlet`; this worktree starts at `81aa4e0`
 | G9a 35-selection reachability scorer | `71314c2` | 31/35 selections (indentation stripped) |
 | G9b indentation-preserving candidates | `d4d368d` | 35/35 selections, 51/51 gauntlet |
 | G10 Blood parity for indentation | `6fa02fc` | 35/35 Python + 1036 Blood tests |
-| G11 docs and gate integration | in progress | — |
+| G11 docs and gate integration | `291f077` | 51/51 + 35/35 selections |
 
 Accepted score sequence: 26 → 30 → 33 → 35 → 51. The frozen baseline
 (`--baseline-check`) is historical G0 proof only; after these fixes it reports
@@ -63,16 +64,32 @@ candidates, capped at 256, accepted at `d4d368d`: 35/35 selections and the
 51/51 gauntlet both green. G10 mirrored the same gutter behavior into the
 Blood core and its tests, accepted at `6fa02fc`: `blood check` ok, 1036
 workspace tests (29 in the core test file, was 1026), probe build/run unchanged,
-Python gauntlet 51/51 and selections 35/35. G11 (this card) wires the
-selection scorer into `scripts/gate` and updates these docs; it changes no
-prototype, core or scorer logic.
+Python gauntlet 51/51 and selections 35/35. G11 (docs and gate integration)
+is accepted at `291f077`: `scripts/gate` now runs the selection scorer
+`--self-test` and `--gate` beside the gauntlet, and `docs/architecture.md`
+records the selection tool and its 19-test suite, the gutter = 2 indentation
+candidates, and the 1036-test Blood count. Gates remain 51/51 and 35/35; the
+test files pass (17 gauntlet tests, 1 expected baseline skip, plus 19 selection
+tests). G11 changed no prototype, core, scorer or fixture logic.
 
-Full `scripts/gate --plain` evidence is orchestrator-owned and disposable:
-at `69a4bd9` with `BLOOD_TOOLCHAIN` unset and the toolchain pin defaulting to
-0.0.22, every stage passed and printed `M0 gate passed` (brash median 0.780 ms;
-60 interactive samples); the worktree was removed and the main checkout
-untouched. No newer full-gate run is claimed here; G11 verifies only the
-non-baseline stages in its worktree.
+The night run is complete at `291f077`. There is still no shell UI, no parser
+gate wiring outside the Python prototype, and no executor wiring: `brash`
+remains a probe that answers only `-c exit` and `--version`, and nothing in the
+executable consumes `core`. `README.md` stays excluded because the main
+worktree already had uncommitted edits there. Remaining decisions — whether to
+merge the night branch, wire a UI/executor, or extend the Blood gate — require
+morning user input.
+
+Full `scripts/gate --plain` evidence is orchestrator-owned and disposable.
+At `69a4bd9` with `BLOOD_TOOLCHAIN` unset, every stage passed and printed
+`M0 gate passed` (brash median 0.780 ms; 60 interactive samples). The final
+night gate at `291f077` with `BLOOD_TOOLCHAIN` unset also passed every stage and
+printed `M0 gate passed` (startup medians: fish-bare 2.631 ms, fish-config
+274.138 ms, brash 0.727 ms, dash 0.768 ms; 60 interactive samples). Both runs
+used disposable worktrees that were removed afterward, leaving the main
+checkout untouched; the branch was committed and pushed. Because the final gate
+ran in a disposable worktree, it did not regenerate the tracked
+`bench/baselines/` files in this branch.
 
 ## Frozen baseline
 
@@ -108,7 +125,7 @@ Score must report at least: existing fixture passes (target 7/7 + exact warning 
 - **G9a** — second independent scorer for the replay corpus: `tools/paste-gauntlet-selections.py` verifies the bundle `SHA256SUMS`, loads the prototype with `runpy`, and scores exact raw, due review and original reachability over all 35 selections; `--gate`, `--json`, and a subject-free `--self-test`. No prototype change. Accepted `71314c2`: 31/35 baseline (`indent`, `quoted-cont`, `chain`, `block` missing), 19 own tests.
 - **G9b** — indentation candidates: keep the fully trimmed baseline rows first, then append deduplicated variants from a gutter = 2 row set (strip at most two leading spaces) within `CANDIDATE_CAP` 256. Accepted `d4d368d`: 35/35 reachable, 51/51 gauntlet, fixtures and parser gate unchanged.
 - **G10** — Blood parity: mirror `normalize_rows(raw, gutter)` and the bounded `GUTTER` = 2 appended candidate set into `core/repair.blood` with tests for the four indentation selections. Accepted `6fa02fc`: `blood check` ok, 1036 tests total (29 core tests), probe and Python gates unchanged.
-- **G11** — docs and gate integration for G9a/G9b/G10: `scripts/gate` runs the selection scorer `--self-test` and `--gate` beside the gauntlet; `docs/architecture.md` documents the new tool, suite, gutter candidates, and 1036-test Blood count; this plan records accepted rows and the disposable full-gate evidence. No prototype, core, scorer or fixture logic changes. In progress in `night/paste-gauntlet-g11`.
+- **G11** — docs and gate integration for G9a/G9b/G10: `scripts/gate` runs the selection scorer `--self-test` and `--gate` beside the gauntlet; `docs/architecture.md` documents the new tool, suite, gutter candidates, and 1036-test Blood count; this plan records accepted rows and the disposable full-gate evidence. Gate 51/51 and selections 35/35; tests 17+19 pass. Accepted `291f077`; no prototype, core, scorer or fixture logic changed.
 
 ## Verification commands
 
