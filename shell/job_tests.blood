@@ -97,6 +97,17 @@ test "interactive job owns the terminal, stops, continues, and returns it" {
         p.write_all(b"\x04")?
         out = read_until_contains(mut p, mut buf, "JOB-HELPER-END", std.time.seconds(5i64))?
 
+        // Drain until the child is reaped, so close() cannot race SIGHUP (pkg/pty.close docs).
+        let deadline: u64 = std.perf.now_ns() + std.time.seconds(5i64).ns.to_u64()
+        let reaped: bool = false
+        while !reaped {
+            if p.try_wait().is_some() { reaped = true } else {
+                if std.perf.now_ns() >= deadline { break }
+                let _ = p.read_within(mut buf, std.time.millis(10i64))?
+            }
+        }
+        assert reaped
+
         assert out.contains("JOB-HELPER-EXITED")
         assert out.contains("JOB-HELPER-OWN-AFTER")
         let status: pty.ExitStatus = pty.Pty.close(move p)
