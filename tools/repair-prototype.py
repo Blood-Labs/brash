@@ -52,13 +52,19 @@ def known_command(word: str) -> bool:
     The prototype asks PATH; brash will consult its in-memory command index
     (builtins, PATH cache, abbrs and functions) so repair never spawns or stats.
     """
-    word = word.strip("\"'")
     if not word:
+        return False
+    if word[0] in "'\"":
+        # A quoted word is data: never strip the quotes and promote it.
         return False
     if word in KEYWORDS or word in BUILTINS:
         return True
-    if word.startswith(("./", "~/")) or ASSIGNMENT.fullmatch(word):
+    # A fish NAME=value prefix starts a command, including CI=1 and CI=.
+    if word.startswith(("./", "~/")) or ASSIGNMENT.match(word):
         return True
+    if word.startswith("/"):
+        # Absolute paths are data under the repo's absolute-path policy.
+        return False
     return shutil.which(word) is not None
 
 
