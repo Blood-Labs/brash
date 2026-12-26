@@ -1,0 +1,8 @@
+/// `core`: pure, capability-free paste-repair analysis. Mirrors the tested
+/// `tools/repair-prototype.py` contract without any parser, filesystem, environment,
+/// subprocess or `PATH` work; callers supply the in-memory command index.
+Package {
+    name: "core"
+    src: "."
+    caps: []
+}

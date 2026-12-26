@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.22"
-    members: [".", "bench/ptybench", "pkg/ansi", "pkg/fuzzy", "pkg/trie", "pkg/toml", "pkg/config", "pkg/ui/doc", "pkg/ui/tokens", "pkg/terminal", "pkg/pty", "pkg/tui"]
+    members: [".", "core", "bench/ptybench", "pkg/ansi", "pkg/fuzzy", "pkg/trie", "pkg/toml", "pkg/config", "pkg/ui/doc", "pkg/ui/tokens", "pkg/terminal", "pkg/pty", "pkg/tui"]
 }

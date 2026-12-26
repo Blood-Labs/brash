@@ -1,0 +1,338 @@
+/// Frozen paste-repair contract tests, mirroring `tools/repair-prototype.py` and the
+/// gauntlet's fixture, warning, collision, and literal evidence. Pure data only: no
+/// parser, filesystem, environment or process is used.
+namespace core.repair_tests
+
+/// Caller-supplied in-memory command index used by every test. No `PATH` lookup exists.
+priv const INDEX: [str; 9] = [
+    "git", "go", "ls", "npm", "blood", "scripts/check", "build", "cargo", "pytest",
+]
+
+priv fn has(items: Vec<str>, want: str) -> bool {
+    for item in items {
+        if item == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !(a[i] == b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn collision_ok(copy: str, first: str, second: str) -> bool {
+    let result = core.analyze(copy, INDEX)
+    result.review && has(result.candidates, first) && has(result.candidates, second)
+}
+
+priv const FX_OC_80: str = r#"     scripts/check session.blood 6 && blood test session_tests.blood --filter
+     'attach from 0 receives output' --fail-fast --verbose --report json --out
+     /tmp/opencode/session-report.json
+"#
+
+priv const FX_CX_HARD_80: str = r#"```bash
+scripts/check session.blood 6 && blood test session_tests.blood --filter 'attach
+ from 0 receives output' --fail-fast --verbose --report json --out /tmp/opencode
+/session-report.json
+```
+"#
+
+priv const FX_LS: str = r#"ls
+   x.md
+"#
+
+priv const FX_TWO_CMDS: str = r#"cd /tmp
+git clone https://example.com/x.git
+"#
+
+priv const FX_OC_LIVE: str = r#"pwd
+     printf 'WRAP-OK [%s] [%s] [%s]\n' 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau                     
+     upsilon phi chi psi omega' 'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' '/tmp/opencode/                    
+     paste-probe/project/session-report-with-a-very-long-file-name.json'                      
+     printf 'THREE-OK\n' 
+"#
+
+priv const FX_CX_LIVE: str = r#"pwd
+printf 'WRAP-OK [%s] [%s] [%s]\n' 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega' 'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' '/tmp/opencode/paste-probe/project/session-report-with-a-very-long-file-name.json'
+printf 'THREE-OK\n'
+"#
+
+priv const FX_CC_LIVE: str = r#"pwd
+  printf 'WRAP-OK [%s] [%s] [%s]\n' 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega'
+  'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' '/tmp/opencode/paste-probe/project/session-report-with-a-very-long-file-name.json'
+  printf 'THREE-OK\n' 
+"#
+
+priv const FX_CC_TRUNCATED: str = r#"● scripts/check session.blood 6 && blood test session_tests.blood --filter 'att…
+"#
+
+priv const EXP_CMD: str = r#"scripts/check session.blood 6 && blood test session_tests.blood --filter 'attach from 0 receives output' --fail-fast --verbose --report json --out /tmp/opencode/session-report.json"#
+
+priv const EXP_THREE: str = r#"pwd
+printf 'WRAP-OK [%s] [%s] [%s]\n' 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega' 'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' '/tmp/opencode/paste-probe/project/session-report-with-a-very-long-file-name.json'
+printf 'THREE-OK\n'"#
+
+priv const NEW_P4: str = r#"printf '%s\n' build lint clean deploy compile validate publish update tests
+  pwd"#
+
+priv const NEW_PATH: str = r#"echo ./projects/frontend/packages/web/components/settings/account/widgets/
+  build/"#
+
+priv const NEW_LITERAL: str = r#"echo './projects/frontend/packages/web/components/settings/account/widgets/
+  builds/index.js'"#
+
+priv const NEW_BACKSLASH: str = r#"echo a \
+  b"#
+
+priv const NEW_MARKER: str = r#"echo Options for this example include this marker at the end of the output row
+  ●"#
+
+priv const NEW_GIT: str = r#"git diff --stat -- src/client/components/SettingsPanel.tsx src/lib/file.ts
+  test"#
+
+priv const NEW_FLAG: str = r#"echo
+  --filter=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789abcdefg
+  hijklmnop"#
+
+priv const NEW_COMMENT: str = r#"echo ok # To see which directory contains the newly generated report just run
+  pwd"#
+
+test "seven paste fixtures keep their frozen expected text" {
+    assert core.repair(FX_OC_80, INDEX).text == EXP_CMD
+    assert core.repair(FX_CX_HARD_80, INDEX).text == EXP_CMD
+    assert core.repair(FX_LS, INDEX).text == r#"ls x.md"#
+    assert core.repair(FX_TWO_CMDS, INDEX).text == r#"cd /tmp
+git clone https://example.com/x.git"#
+    assert core.repair(FX_OC_LIVE, INDEX).text == EXP_THREE
+    assert core.repair(FX_CX_LIVE, INDEX).text == EXP_THREE
+    assert core.repair(FX_CC_LIVE, INDEX).text == EXP_THREE
+}
+
+test "a truncated paste keeps the exact raw frame and warns once" {
+    let result = core.analyze(FX_CC_TRUNCATED, INDEX)
+    assert result.raw == FX_CC_TRUNCATED
+    assert result.text == FX_CC_TRUNCATED
+    assert result.warnings.len() == 1u64
+    assert result.warnings[0] == "truncated: harness dropped text; kept raw"
+    assert result.review
+    assert result.candidates.len() == 1u64
+    assert result.candidates[0] == FX_CC_TRUNCATED
+}
+
+test "a clean one-row identity needs no review" {
+    let result = core.analyze("ls x.md", INDEX)
+    assert result.text == "ls x.md"
+    assert !result.review
+    assert result.candidates.len() == 1u64
+    assert result.candidates[0] == "ls x.md"
+}
+
+test "command recognition uses builtins, assignments and the caller index only" {
+    assert core.known_command("pwd", INDEX)
+    assert core.known_command("CI=1", INDEX)
+    assert core.known_command("CI=", INDEX)
+    assert core.known_command("./x", INDEX)
+    assert core.known_command("~/x", INDEX)
+    assert core.known_command("git", INDEX)
+    assert !core.known_command("nosuchcmd", INDEX)
+    assert !core.known_command("/usr/bin/true", ["/usr/bin/true"])
+    assert !core.known_command("'pwd'", INDEX)
+    assert !core.known_command("\"pwd\"", INDEX)
+    assert core.starts_command("CI=1 echo ok", INDEX)
+    assert !core.starts_command("/usr/bin/true", INDEX)
+}
+
+test "normalization drops fences, CR, padding, gutters and leading markers" {
+    assert core.normalize(r#"```bash
+  echo hi  
+```"#) == ["echo hi"]
+    assert core.normalize("a\r\nb\rc") == ["a", "b", "c"]
+    assert core.normalize("  $ echo hi\n") == ["echo hi"]
+    assert core.normalize("●\n❯ pwd") == ["pwd"]
+    assert core.normalize("●").len() == 1u64
+    assert core.normalize(" \n").len() == 0u64
+}
+
+test "a standalone marker after real text stays data" {
+    let result = core.analyze("echo\n  ●", INDEX)
+    assert core.normalize("echo\n  ●") == ["echo", "●"]
+    assert result.text == "echo ●"
+    assert result.review
+    assert has(result.candidates, "echo ●")
+    assert has(result.candidates, r#"echo
+●"#)
+}
+
+test "an active backslash keeps its LF; an even run is a real break" {
+    assert core.decide("echo a \\", "b", INDEX) is .Continuation
+    assert core.decide("echo a \\\\", "b", INDEX) is .Break
+    let result = core.analyze(r#"echo a \
+  b"#, INDEX)
+    assert result.text == "echo a \\\nb"
+    assert result.review
+    assert has(result.candidates, "echo a \\\nb")
+}
+
+test "quote, bracket, operator, path and bare rules decide boundaries" {
+    assert core.decide("echo a &&", "b", INDEX) is .Space
+    assert core.decide("echo (ls", "b", INDEX) is .Space
+    assert core.decide("echo 'one", "two'", INDEX) is .Space
+    assert core.decide("sed 's/a/", "b/'", INDEX) is .Tight
+    assert core.decide("echo one/", "two", INDEX) is .Tight
+    assert core.decide("echo /", "x", INDEX) is .Space
+    assert core.decide("cd /tmp", "git clone x", INDEX) is .Break
+    assert core.decide("ls", "x.md", INDEX) is .Space
+}
+
+test "the p4 copy keeps pwd reachable as an argument or a command" {
+    let result = core.analyze(NEW_P4, INDEX)
+    assert result.text == r#"printf '%s\n' build lint clean deploy compile validate publish update tests
+pwd"#
+    assert result.review
+    assert has(result.candidates, r#"printf '%s\n' build lint clean deploy compile validate publish update tests pwd"#)
+    assert has(result.candidates, result.text)
+}
+
+test "the path copy keeps one path and two arguments reachable" {
+    let result = core.analyze(NEW_PATH, INDEX)
+    assert result.text == r#"echo ./projects/frontend/packages/web/components/settings/account/widgets/build/"#
+    assert result.review
+    assert has(result.candidates, r#"echo ./projects/frontend/packages/web/components/settings/account/widgets/ build/"#)
+    assert has(result.candidates, result.text)
+}
+
+test "the quoted literal keeps a space and no separator reachable" {
+    let result = core.analyze(NEW_LITERAL, INDEX)
+    assert result.text == r#"echo './projects/frontend/packages/web/components/settings/account/widgets/builds/index.js'"#
+    assert result.review
+    assert has(result.candidates, r#"echo './projects/frontend/packages/web/components/settings/account/widgets/ builds/index.js'"#)
+    assert has(result.candidates, result.text)
+}
+
+test "the marker copy keeps the marker as data" {
+    let result = core.analyze(NEW_MARKER, INDEX)
+    assert result.text == r#"echo Options for this example include this marker at the end of the output row ●"#
+    assert result.review
+    assert has(result.candidates, result.text)
+    assert has(result.candidates, r#"echo Options for this example include this marker at the end of the output row
+●"#)
+}
+
+test "the git pathspec copy keeps test reachable as an argument or a command" {
+    let result = core.analyze(NEW_GIT, INDEX)
+    assert result.text == r#"git diff --stat -- src/client/components/SettingsPanel.tsx src/lib/file.ts
+test"#
+    assert result.review
+    assert has(result.candidates, r#"git diff --stat -- src/client/components/SettingsPanel.tsx src/lib/file.ts test"#)
+    assert has(result.candidates, result.text)
+}
+
+test "the long flag copy keeps the split token reachable" {
+    let result = core.analyze(NEW_FLAG, INDEX)
+    assert result.text == r#"echo --filter=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789abcdefg hijklmnop"#
+    assert result.review
+    assert has(result.candidates, r#"echo --filter=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop"#)
+}
+
+test "the comment copy keeps the comment extent and the command reachable" {
+    let result = core.analyze(NEW_COMMENT, INDEX)
+    assert result.text == r#"echo ok # To see which directory contains the newly generated report just run
+pwd"#
+    assert result.review
+    assert has(result.candidates, r#"echo ok # To see which directory contains the newly generated report just run pwd"#)
+    assert has(result.candidates, result.text)
+}
+
+test "a LF inside an open quote stays a candidate and is not silently folded" {
+    let result = core.analyze(r#"echo 'a
+  b'"#, INDEX)
+    assert result.text == "echo 'a b'"
+    assert result.review
+    assert has(result.candidates, "echo 'a\nb'")
+}
+
+test "all six collision pairs keep both originals reachable and require review" {
+    assert collision_ok(
+        r#"printf '%s\n' install build clean lint coverage format serve deploy bundle
+  test"#,
+        r#"printf '%s\n' install build clean lint coverage format serve deploy bundle test"#,
+        r#"printf '%s\n' install build clean lint coverage format serve deploy bundle
+test"#)
+    assert collision_ok(
+        r#"echo Commands available in this small environment include echo printf tests
+  pwd"#,
+        "echo Commands available in this small environment include echo printf tests pwd",
+        r#"echo Commands available in this small environment include echo printf tests
+pwd"#)
+    assert collision_ok(
+        NEW_PATH,
+        r#"echo ./projects/frontend/packages/web/components/settings/account/widgets/ build/"#,
+        r#"echo ./projects/frontend/packages/web/components/settings/account/widgets/build/"#)
+    assert collision_ok(
+        NEW_LITERAL,
+        r#"echo './projects/frontend/packages/web/components/settings/account/widgets/ builds/index.js'"#,
+        r#"echo './projects/frontend/packages/web/components/settings/account/widgets/builds/index.js'"#)
+    assert collision_ok(
+        NEW_COMMENT,
+        "echo ok # To see which directory contains the newly generated report just run pwd",
+        r#"echo ok # To see which directory contains the newly generated report just run
+pwd"#)
+    assert collision_ok(
+        NEW_P4,
+        r#"printf '%s\n' build lint clean deploy compile validate publish update tests pwd"#,
+        r#"printf '%s\n' build lint clean deploy compile validate publish update tests
+pwd"#)
+}
+
+test "candidate enumeration is complete up to five boundaries" {
+    let result = core.analyze("a\nb\nc\nd\ne\nf", INDEX)
+    assert result.review
+    assert result.candidates.len() == 243u64
+    assert result.candidates[0] == "a b c d e f"
+    assert result.text == "a b c d e f"
+}
+
+test "candidate enumeration stays bounded and deterministic on wide pastes" {
+    let rows: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < 86u64 {
+        let slot = i % 4u64
+        if slot == 0u64 {
+            rows.push("alpha$i")
+        } else if slot == 1u64 {
+            rows.push("beta$i/")
+        } else if slot == 2u64 {
+            rows.push("gamma$i")
+        } else {
+            rows.push("pwd")
+        }
+        i += 1u64
+    }
+    let raw: str = ""
+    let at: u64 = 0u64
+    while at < rows.len() {
+        if at > 0u64 {
+            raw.push("\n")
+        }
+        raw.push(rows[at].clone())
+        at += 1u64
+    }
+    let first = core.analyze(raw, INDEX)
+    let second = core.analyze(raw, INDEX)
+    assert first.review
+    assert first.candidates.len() == 171u64
+    assert first.candidates.len() <= core.CANDIDATE_CAP
+    assert first.candidates[0] == first.text
+    assert same(first.candidates, second.candidates)
+}

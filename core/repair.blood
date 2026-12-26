@@ -1,0 +1,644 @@
+/// Pure paste-repair analysis: normalization, boundary decisions, suggested repair,
+/// and the review candidate contract from `tools/repair-prototype.py`.
+///
+/// This module never parses, executes or looks up anything. There is no FFI, no
+/// filesystem, no environment, no subprocess and no `PATH` scan. Command recognition
+/// only consults the builtins/keywords listed here plus the caller's in-memory index
+/// of command names, so a shell that owns a real command index can pass it in.
+///
+/// Differences from the Python prototype are limited to the parser gate: `repair` and
+/// `analyze` do not call `fish --no-execute`, so a candidate that the shell's parser
+/// later rejects must be handled outside this package (keep the exact raw bytes).
+namespace core
+
+/// Every way a normalized row boundary can continue the previous row.
+///
+/// `Continuation` keeps an active (odd) backslash run and the LF it escapes; `Break`
+/// is a real line break (an even backslash run, or a line the caller's index does not
+/// recognize as a command start). Both render as `"\n"` in candidate text, but they
+/// differ for the next boundary because `Break` starts a new output row.
+@derive(Copy, std.Eq)
+pub enum Boundary {
+    Break,
+    Space,
+    Tight,
+    Continuation,
+}
+
+/// One candidate separator between normalized rows.
+@derive(Copy, std.Eq)
+pub enum Separator {
+    Space,
+    Tight,
+    Newline,
+}
+
+/// Suggested repair plus the warnings that keep the raw paste.
+pub struct Repair {
+    pub text: str,
+    pub warnings: Vec<str>,
+}
+
+/// Review contract: exact raw input, suggested text, warnings, whether a choice is
+/// required, and every reachable boundary variant of the normalized rows.
+pub struct Analysis {
+    pub raw: str,
+    pub text: str,
+    pub warnings: Vec<str>,
+    pub review: bool,
+    pub candidates: Vec<str>,
+}
+
+/// Fish block keywords that may start a new line. `in` is excluded: a break before
+/// `in` would split `for x in ...`.
+priv const KEYWORDS: [str; 15] = [
+    "begin", "end", "if", "else", "for", "while", "switch", "case", "function",
+    "return", "break", "continue", "and", "or", "not",
+]
+
+/// Fish builtins recognized without any process or filesystem lookup.
+priv const BUILTINS: [str; 33] = [
+    "cd", "exit", "true", "false", "test", "source", "eval", "exec", "execute",
+    "command", "builtin", "printf", "echo", "set", "string", "math", "count",
+    "read", "type", "pwd", "times", "umask", "jobs", "fg", "bg", "wait", "kill",
+    "trap", "bind", "abbr", "history", "random", "contains",
+]
+
+/// A lone separator token at the end of a row is a separate argument, not a token
+/// that the wrapped next row continues.
+priv const BARE: [str; 10] = ["/", "-", "--", "=", ":", "..", ".", ",", "+", "@"]
+
+/// Standalone prompt/UI marker rows: data only when they follow real text.
+priv const STANDALONE_MARKERS: [str; 6] = ["⏺", "❯", "›", "●", "$", ">"]
+
+/// Prompt markers that may prefix real text on the same row.
+priv const PREFIX_MARKERS: [str; 5] = ["⏺", "❯", "›", "●", "$"]
+
+/// Candidate enumeration stops here, matching the Python contract.
+pub const CANDIDATE_CAP: u64 = 256
+
+/// The canonical text of one separator.
+pub fn separator_text(sep: Separator) -> str {
+    if sep is .Space {
+        " "
+    } else if sep is .Tight {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+/// True when the untouched raw paste shows that the harness dropped text.
+///
+/// The Unicode ellipsis means text was lost wherever it appears; a row ending in
+/// ASCII `...` is the older trailing-ellipsis heuristic. Checked before any
+/// normalization, so a warning never returns a stripped or joined buffer.
+pub fn truncated(raw: str) -> bool {
+    if raw.contains("…") {
+        return true
+    }
+    let rows = std.text.split(raw, "\n")
+    for row in rows {
+        if row.ends_with("...") {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalize a kitty-style copy: unify CR/CRLF, strip row padding and gutter
+/// indentation, drop fence-only and blank rows, strip a one-time prompt prefix, and
+/// drop standalone marker rows only when they form the leading prefix.
+pub fn normalize(raw: str) -> Vec<str> {
+    let crlf = std.text.replace(raw, "\r\n", "\n")
+    let unified = std.text.replace(crlf, "\r", "\n")
+    let parts = std.text.split(unified, "\n")
+    let lines: Vec<str> = Vec.with_capacity(parts.len())
+    for part in parts {
+        let line = part.trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        if is_fence(line) {
+            continue
+        }
+        if is_standalone(line) {
+            lines.push(line)
+            continue
+        }
+        let stripped = strip_prefix_marker(line)
+        if stripped.len() > 0u64 {
+            lines.push(stripped)
+        }
+    }
+    let start: u64 = 0u64
+    while start < lines.len() && is_standalone(lines[start]) {
+        start += 1u64
+    }
+    if start > 0u64 && start < lines.len() {
+        let kept: Vec<str> = Vec.with_capacity(lines.len() - start)
+        let i: u64 = start
+        while i < lines.len() {
+            kept.push(lines[i].clone())
+            i += 1u64
+        }
+        return kept
+    }
+    lines
+}
+
+/// True when `word` can start a command, judged only by builtins/keywords, `./x`
+/// and `~/x` prefixes, `NAME=value` assignment prefixes, and the caller's in-memory
+/// command index. Quoted first words stay data, and absolute `/...` paths are data.
+pub fn known_command(word: str, index: [str]) -> bool {
+    if word.len() == 0u64 {
+        return false
+    }
+    let first = word.byte(0u64)
+    if first == '\'' || first == '"' {
+        return false
+    }
+    for name in KEYWORDS {
+        if word == name {
+            return true
+        }
+    }
+    for name in BUILTINS {
+        if word == name {
+            return true
+        }
+    }
+    if word.starts_with("./") || word.starts_with("~/") {
+        return true
+    }
+    if is_assignment_prefix(word) {
+        return true
+    }
+    if first == '/' {
+        return false
+    }
+    for name in index {
+        if word == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the first whitespace-separated word of `line` starts a command.
+pub fn starts_command(line: str, index: [str]) -> bool {
+    let words = std.text.split_whitespace(line)
+    if words.len() == 0u64 {
+        return false
+    }
+    known_command(words[0], index)
+}
+
+/// The boundary decision for one pair of rows, mirroring the prototype's order:
+/// active/even backslash runs first, then trailing operators, open brackets, open
+/// quotes, command starts, wrapped paths, bare separators, and no-space endings.
+pub fn decide(prev: str, next: str, index: [str]) -> Boundary {
+    let lex_quote = scan_quote(prev)
+    let depth = scan_bracket_depth(prev)
+    let trailing = has_trailing_operator(prev)
+    let end_quote = end_quote(prev)
+    let backslashes = end_backslashes(prev)
+    if end_quote is .None && backslashes > 0u64 {
+        if backslashes % 2u64 == 1u64 {
+            return .Continuation
+        }
+        return .Break
+    }
+    let words = std.text.split_whitespace(prev)
+    let last: str = if words.len() > 0u64 { words[words.len() - 1u64].clone() } else { "" }
+    if trailing {
+        return .Space
+    }
+    if depth > 0i64 {
+        return .Space
+    }
+    if lex_quote is .Some(_) {
+        if prev.len() > 0u64 && (prev.byte(prev.len() - 1u64) == '-' || prev.byte(prev.len() - 1u64) == '/') {
+            return .Tight
+        }
+        return .Space
+    }
+    if starts_command(next, index) {
+        return .Break
+    }
+    if (next.starts_with("/") || next.starts_with("./")) && last.contains("/") && !is_bare(last) {
+        return .Tight
+    }
+    if is_bare(last) {
+        return .Space
+    }
+    if prev.len() > 0u64 && is_nospace_end(prev.byte(prev.len() - 1u64)) {
+        return .Tight
+    }
+    .Space
+}
+
+/// Baseline separator per row boundary: the `decide()` join, or `"\n"` for a break.
+pub fn boundary_seps(rows: Vec<str>, index: [str]) -> Vec<Separator> {
+    let out: Vec<Separator> = Vec.with_capacity(if rows.len() > 0u64 { rows.len() - 1u64 } else { 0u64 })
+    let i: u64 = 0u64
+    while i + 1u64 < rows.len() {
+        out.push(separator_of(decide(rows[i], rows[i + 1u64], index)))
+        i += 1u64
+    }
+    out
+}
+
+/// Return the suggested text and warnings. A truncated paste keeps the exact raw
+/// input, and the whole candidate is the caller's next step; this package never
+/// spawns a parser.
+pub fn repair(raw: str, index: [str]) -> Repair {
+    if truncated(raw) {
+        let warnings: Vec<str> = ["truncated: harness dropped text; kept raw"]
+        return Repair { text: raw.clone(), warnings: warnings }
+    }
+    let rows = normalize(raw)
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for row in rows {
+        if out.len() == 0u64 {
+            out.push(row.clone())
+            continue
+        }
+        let last: u64 = out.len() - 1u64
+        let action = decide(out[last], row, index)
+        if action is .Break {
+            out.push(row.clone())
+        } else if action is .Space {
+            out[last].push(" ")
+            out[last].push(row.clone())
+        } else if action is .Continuation {
+            out[last].push("\n")
+            out[last].push(row.clone())
+        } else {
+            out[last].push(row.clone())
+        }
+    }
+    let text: str = ""
+    let i: u64 = 0u64
+    while i < out.len() {
+        if i > 0u64 {
+            text.push("\n")
+        }
+        text.push(out[i].clone())
+        i += 1u64
+    }
+    Repair { text: text, warnings: Vec.new() }
+}
+
+/// The review contract. A warned paste exposes only the raw frame and requires
+/// review; any multi-row paste requires review; a clean single-row identity does
+/// not. Candidate text never re-adds the indentation normalization removed.
+pub fn analyze(raw: str, index: [str]) -> Analysis {
+    let repaired = repair(raw, index)
+    let Repair { text, warnings } = repaired
+    if warnings.len() > 0u64 {
+        let candidates: Vec<str> = [raw.clone()]
+        return Analysis {
+            raw: raw.clone(),
+            text: text,
+            warnings: warnings,
+            review: true,
+            candidates: candidates,
+        }
+    }
+    let rows = normalize(raw)
+    let candidates = candidate_texts(rows, index)
+    Analysis {
+        raw: raw.clone(),
+        text: text,
+        warnings: Vec.new(),
+        review: rows.len() > 1u64,
+        candidates: candidates,
+    }
+}
+
+@inline
+priv fn is_fence(line: str) -> bool {
+    line.starts_with("```") || line.starts_with("~~~")
+}
+
+@inline
+priv fn is_standalone(line: str) -> bool {
+    for marker in STANDALONE_MARKERS {
+        if line == marker {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_prefix_marker(line: str) -> str {
+    for marker in PREFIX_MARKERS {
+        let probe = std.text.concat(marker, " ")
+        if line.starts_with(probe) {
+            return line[probe.len()..].trim()
+        }
+    }
+    line.clone()
+}
+
+priv fn separator_of(boundary: Boundary) -> Separator {
+    if boundary is .Space {
+        .Space
+    } else if boundary is .Tight {
+        .Tight
+    } else {
+        .Newline
+    }
+}
+
+@inline
+priv fn is_nospace_end(b: u8) -> bool {
+    b == '-' || b == '/' || b == '.' || b == '=' || b == '_' || b == ':' || b == '@' || b == '+' || b == ','
+}
+
+priv fn is_bare(last: str) -> bool {
+    for token in BARE {
+        if last == token {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_assignment_prefix(word: str) -> bool {
+    let first = word.byte(0u64)
+    if !is_name_start(first) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < word.len() {
+        let b = word.byte(i)
+        if b == '=' {
+            return true
+        }
+        if !is_name_cont(b) {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+priv fn is_name_start(b: u8) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_name_cont(b: u8) -> bool {
+    is_name_start(b) || (b >= '0' && b <= '9')
+}
+
+/// The quote char left open at the end of `prev`, using the prototype lexer that
+/// skips a byte after every backslash (except inside single quotes for the
+/// backslash-run check below).
+priv fn scan_quote(line: str) -> Option<u8> {
+    let quote: Option<u8> = .None
+    let i: u64 = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == '\'' || c == '"' {
+            quote = .Some(c)
+        }
+        i += 1u64
+    }
+    quote
+}
+
+@inline
+priv fn scan_bracket_depth(line: str) -> i64 {
+    let depth: i64 = 0i64
+    let quote: Option<u8> = .None
+    let i: u64 = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == '\'' || c == '"' {
+            quote = .Some(c)
+        } else if c == '(' || c == '{' {
+            depth += 1i64
+        } else if c == ')' || c == '}' {
+            depth -= 1i64
+        }
+        i += 1u64
+    }
+    depth
+}
+
+priv fn has_trailing_operator(line: str) -> bool {
+    let end = line.trim_end()
+    if end.len() == 0u64 {
+        return false
+    }
+    if end.ends_with("&&") || end.ends_with("||") {
+        return true
+    }
+    let last = end.byte(end.len() - 1u64)
+    last == '|' || last == '>' || last == '&' || last == ';' || last == '(' || last == '\\'
+}
+
+/// The quote left open by the backslash-run lexer, where a backslash is an escape
+/// outside single quotes (fish keeps most of them literal there).
+priv fn end_quote(line: str) -> Option<u8> {
+    let quote: Option<u8> = .None
+    let i: u64 = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        let in_single = quote is .Some(q) && q == '\''
+        if c == '\\' && !in_single {
+            i += 2u64
+            continue
+        }
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == '\'' || c == '"' {
+            quote = .Some(c)
+        }
+        i += 1u64
+    }
+    quote
+}
+
+priv fn end_backslashes(line: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = line.len()
+    while at > 0u64 && line.byte(at - 1u64) == '\\' {
+        count += 1u64
+        at -= 1u64
+    }
+    count
+}
+
+/// All reachable boundary variants: up to `CANDIDATE_CAP` strings, baseline first.
+/// Up to five boundaries every space/tight/newline combination is enumerated; wider
+/// rows use the baseline, then one-boundary alternatives in row order, then the
+/// three uniform joins if room. Duplicate texts are dropped in first-seen order.
+priv fn candidate_texts(rows: Vec<str>, index: [str]) -> Vec<str> {
+    if rows.len() == 0u64 {
+        return Vec.new()
+    }
+    if rows.len() == 1u64 {
+        let one: Vec<str> = Vec.with_capacity(1u64)
+        one.push(rows[0].clone())
+        return one
+    }
+    let base = boundary_seps(rows, index)
+    let n: u64 = rows.len() - 1u64
+    let combos = if n <= 5u64 { ordered_full(base, n) } else { wide_combos(base, n) }
+    let out: Vec<str> = Vec.with_capacity(combos.len())
+    let seen: Vec<str> = Vec.with_capacity(combos.len())
+    for combo in combos {
+        let text = join_rows(rows, combo)
+        let duplicate: bool = false
+        for prior in seen {
+            if text == prior {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            seen.push(text.clone())
+            out.push(text)
+        }
+    }
+    out
+}
+
+/// Enumerate every combination in product order and move the baseline first.
+priv fn ordered_full(base: Vec<Separator>, n: u64) -> Vec<Vec<Separator>> {
+    let all = all_combos(n)
+    let out: Vec<Vec<Separator>> = Vec.with_capacity(all.len())
+    for combo in all {
+        if combo_eq(combo, base) {
+            out.push(combo.clone())
+        }
+    }
+    for combo in all {
+        if !combo_eq(combo, base) {
+            out.push(combo.clone())
+        }
+    }
+    out
+}
+
+priv fn all_combos(n: u64) -> Vec<Vec<Separator>> {
+    let count = pow3(n)
+    let out: Vec<Vec<Separator>> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let combo: Vec<Separator> = Vec.with_capacity(n)
+        let j: u64 = 0u64
+        while j < n {
+            let place = pow3(n - 1u64 - j)
+            combo.push(separator_from_digit((i / place) % 3u64))
+            j += 1u64
+        }
+        out.push(combo)
+        i += 1u64
+    }
+    out
+}
+
+/// The wide-input path: baseline, then single-boundary alternatives, then uniform
+/// joins while the cap has room, so no list grows past `CANDIDATE_CAP`.
+priv fn wide_combos(base: Vec<Separator>, n: u64) -> Vec<Vec<Separator>> {
+    let out: Vec<Vec<Separator>> = Vec.with_capacity(CANDIDATE_CAP)
+    out.push(base.clone())
+    let at: u64 = 0u64
+    while at < n {
+        if out.len() + 3u64 > CANDIDATE_CAP {
+            break
+        }
+        let digit: u64 = 0u64
+        while digit < 3u64 {
+            let combo = base.clone()
+            combo[at] = separator_from_digit(digit)
+            out.push(combo)
+            digit += 1u64
+        }
+        at += 1u64
+    }
+    let digit: u64 = 0u64
+    while digit < 3u64 {
+        if out.len() < CANDIDATE_CAP {
+            let combo: Vec<Separator> = Vec.with_capacity(n)
+            let k: u64 = 0u64
+            while k < n {
+                combo.push(separator_from_digit(digit))
+                k += 1u64
+            }
+            out.push(combo)
+        }
+        digit += 1u64
+    }
+    out
+}
+
+priv fn combo_eq(combo: Vec<Separator>, base: Vec<Separator>) -> bool {
+    if combo.len() != base.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < combo.len() {
+        if !(combo[i] == base[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn join_rows(rows: Vec<str>, combo: Vec<Separator>) -> str {
+    let text: str = ""
+    text.push(rows[0].clone())
+    let i: u64 = 0u64
+    while i < combo.len() {
+        text.push(separator_text(combo[i]))
+        text.push(rows[i + 1u64].clone())
+        i += 1u64
+    }
+    text
+}
+
+@inline
+priv fn separator_from_digit(digit: u64) -> Separator {
+    if digit == 0u64 {
+        .Space
+    } else if digit == 1u64 {
+        .Tight
+    } else {
+        .Newline
+    }
+}
+
+priv fn pow3(n: u64) -> u64 {
+    let value: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        value *= 3u64
+        i += 1u64
+    }
+    value
+}
