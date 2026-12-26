@@ -114,7 +114,9 @@ blood build ptybench.main -o build/ptybench
 
 python3 tools/repair-prototype.py \
   fixtures/paste/fx-oc-80.txt fixtures/paste/fx-cx-hard-80.txt \
-  fixtures/paste/fx-ls.txt fixtures/paste/fx-two-cmds.txt
+  fixtures/paste/fx-ls.txt fixtures/paste/fx-two-cmds.txt \
+  fixtures/paste/fx-oc-live.txt fixtures/paste/fx-cx-live.txt \
+  fixtures/paste/fx-cc-live.txt
 test -s fixtures/paste/fx-cc-truncated.txt
 
 bbench -w 3 -r 30 --no-verify --json bench/baselines/startup.json \
@@ -144,7 +146,7 @@ read through `git archive`.
 `scripts/gate` stops at the first failure and exits 1; usage errors exit 2.
 Progress and captured command output go to stderr, verdict lines to stdout.
 Stages: vendor bytes, probe repeat (`blood check`, `blood test`, build, run),
-PTY build, paste fixtures (four PASS lines, two distinct control commands,
+PTY build, paste fixtures (seven PASS lines, two distinct control commands,
 non-empty truncated fixture), startup benchmark, interactive benchmark, and
 baseline validation plus install. Validation runs before any copy, so a failed
 run leaves the prior `bench/baselines/` files untouched. `--plain` is ASCII-only;

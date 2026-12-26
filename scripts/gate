@@ -20,6 +20,9 @@ readonly PASTE_FIXTURES=(
   fixtures/paste/fx-cx-hard-80.txt
   fixtures/paste/fx-ls.txt
   fixtures/paste/fx-two-cmds.txt
+  fixtures/paste/fx-oc-live.txt
+  fixtures/paste/fx-cx-live.txt
+  fixtures/paste/fx-cc-live.txt
 )
 readonly TRUNCATED_FIXTURE=fixtures/paste/fx-cc-truncated.txt
 
@@ -140,8 +143,8 @@ stage_paste() {
   cat "$tmp/paste.out"
   local passes
   passes=$(grep -c ': PASS' "$tmp/paste.out")
-  [[ $passes -eq 4 ]] || {
-    printf 'expected 4 PASS lines, got %s\n' "$passes" >&2
+  [[ $passes -eq 7 ]] || {
+    printf 'expected 7 PASS lines, got %s\n' "$passes" >&2
     return 1
   }
   local controls
@@ -286,7 +289,7 @@ run_stage "vendor bytes" stage_vendor
 run_stage "probe repeat: blood check, blood test, build, ./brash -c exit" stage_probe
 run_stage "PTY benchmark build" stage_pty_build
 run_stage "paste fixtures" stage_paste
-info "paste: 4 fixtures pass; R10 (cc-truncated) pending M1, not a pass"
+info "paste: 7 fixtures pass; R10 (cc-truncated) pending M1, not a pass"
 run_stage "startup benchmark: 4 groups x 30 runs" stage_startup
 run_stage "interactive benchmark: 2 shells x 30 runs" stage_interactive
 run_stage "baseline validation and install" stage_baselines

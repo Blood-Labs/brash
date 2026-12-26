@@ -1,0 +1,4 @@
+pwd
+  printf 'WRAP-OK [%s] [%s] [%s]\n' 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega'
+  'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' '/tmp/opencode/paste-probe/project/session-report-with-a-very-long-file-name.json'
+  printf 'THREE-OK\n' 

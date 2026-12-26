@@ -72,14 +72,23 @@ build/ptybench --runs 2
 
 ## Paste repair fixtures
 
-The repair prototype runs the paste rules against real captures instead of guessed input:
+The repair prototype runs one join rule over real captures instead of guessed
+input. It strips fences, prompt markers, trailing row padding and the gutter
+indent, then decides each line break: join with a space when the next line
+cannot start a command, join with no space when the break sits inside a token
+(path, hyphen, `--opt=`), and split when the next line starts a known command.
+Commands stay newline-separated and must pass `fish --no-execute`; a `…`
+truncation warns and stays raw.
 
 ```bash
 python3 tools/repair-prototype.py fixtures/paste/fx-oc-80.txt fixtures/paste/fx-cx-hard-80.txt \
-    fixtures/paste/fx-ls.txt fixtures/paste/fx-two-cmds.txt
+    fixtures/paste/fx-ls.txt fixtures/paste/fx-two-cmds.txt fixtures/paste/fx-oc-live.txt \
+    fixtures/paste/fx-cx-live.txt fixtures/paste/fx-cc-live.txt
 ```
 
-Each fixture prints `PASS` or `FAIL` with the joined command and a `bash -n` syntax result. `fixtures/paste/fx-cc-truncated.txt` exists to prove the truncation rule warns instead of guessing. The prototype accepts fixture paths as positional arguments; it has no flag surface.
+Each fixture prints `PASS`, `FAIL` or `WARN` with the repaired commands and a
+`fish -n` syntax result. `--stdin` prints the repaired text for a clipboard
+probe; otherwise fixture paths are positional arguments.
 
 ## Roadmap
 

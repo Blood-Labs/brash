@@ -1,38 +1,74 @@
 #!/usr/bin/env python3
-"""repair.py - draft of blux smart-paste rules, run over captured fixtures.
+"""repair-prototype.py - draft of the brash smart-paste joiner, run over captures.
 
-Usage: python3 repair.py FILES...
-Exit 0 when every fixture's repaired output matches expectation() (print PASS/FAIL).
+Normalize a kitty-style copy (drop fences and prompt markers, strip trailing
+row padding and the gutter indent), then decide each line break:
+
+  JOIN, one space   next line cannot start a command, or prev is unfinished
+                    (open quote/bracket, trailing operator)
+  JOIN, no space    the break sits inside a token: prev ends in - / . _ = : @ ,
+                    (or - / inside an open quote), and prev is not a bare
+                    separator such as "/", "--" or "="
+  BREAK             prev is finished and next starts a known command
+
+Commands stay newline-separated for the fish buffer. The whole result must pass
+`fish --no-execute -c`; otherwise the raw paste is kept. A trailing ellipsis
+means the harness dropped text: warn and keep raw, never guess.
+
+Usage:
+  python3 repair-prototype.py FILES...
+  python3 repair-prototype.py --stdin      # repaired text only, for a clipboard probe
+Exit 0 when every fixture matches expectation(); print PASS/FAIL per file.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
 
-BUILTINS = set("""cd exit true false test source eval exec execute command builtin printf echo
-                      set string math count read begin if for while switch function return break continue and or not""".split())
-MARKERS = ("⏺", "❯", "›", "$", ">")
-OPEN_OPS = ("|", "&&", "||", ">", ">>", "<<", "<", "(", "{", ",")
-LEAD_TOKEN = ("'", '"', "(", "/", "./", "~", "$", "{")
+# Fish block keywords that may legitimately start a new line. "in" is excluded:
+# a break before "in" would split `for x in ...` and fail to parse.
+KEYWORDS = set("begin end if else for while switch case function return break "
+               "continue and or not".split())
+BUILTINS = set("""cd exit true false test source eval exec execute command builtin
+                  printf echo set string math count read type pwd times umask jobs
+                  fg bg wait kill trap bind abbr history random contains""".split())
+# A trailing punctuation that continues the current token rather than ending it.
+NOSPACE_END = set("-/.=_:@+,,")
+# A lone separator at the end of a line is a separate argument, not a split token.
+BARE = {"/", "-", "--", "=", ":", "..", ".", ",", "+", "@"}
+PREFIX_MARKERS = ("⏺", "❯", "›", "●", "$")
+STANDALONE_MARKERS = {"⏺", "❯", "›", "●", "$", ">"}
+FENCE = re.compile(r"^\s*(?:```|~~~)")
+TRUNCATED = re.compile(r"…|\.\.\.$")
+TRAILING_OP = re.compile(r"(?:&&|\|\||[|>&;(]|\\)$")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def known_cmd(word: str) -> bool:
-    if not word or word in BUILTINS:
+def known_command(word: str) -> bool:
+    """True when word can start a command.
+
+    The prototype asks PATH; brash will consult its in-memory command index
+    (builtins, PATH cache, abbrs and functions) so repair never spawns or stats.
+    """
+    word = word.strip("\"'")
+    if not word:
+        return False
+    if word in KEYWORDS or word in BUILTINS:
         return True
-    if word.startswith(("./", "/", "~/", "$", "(", "{")):
+    if word.startswith(("./", "~/")) or ASSIGNMENT.fullmatch(word):
         return True
     return shutil.which(word) is not None
 
 
-def is_pathish(s: str) -> bool:
-    tok = s.rstrip().split(" ")[-1] if s.strip() else ""
-    return ("/" in tok) or tok.endswith((".", "..")) or (tok.startswith(".") and len(tok) > 1)
+def starts_command(line: str) -> bool:
+    first = line.split(None, 1)[0] if line.strip() else ""
+    return known_command(first)
 
 
-def unbalanced(line: str) -> bool:
-    quote = False
-    sq = 0
-    dq = 0
+def lex_state(line: str):
+    """Return (open quote char|None, bracket depth, trailing operator)."""
+    quote = None
     depth = 0
     i = 0
     while i < len(line):
@@ -40,68 +76,85 @@ def unbalanced(line: str) -> bool:
         if c == "\\":
             i += 2
             continue
-        if c == "'" and not quote:
-            sq += 1
-        elif c == '"' and not quote:
-            dq += 1
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
         elif c in "({":
             depth += 1
         elif c in ")}":
             depth -= 1
         i += 1
-    return sq % 2 == 1 or dq % 2 == 1 or depth > 0
+    return quote, depth, bool(TRAILING_OP.search(line.rstrip()))
 
 
-def repair(text: str) -> str:
+def decide(prev: str, nxt: str):
+    """Return ("join", sep) or ("break", None) for one line boundary."""
+    quote, depth, trailing_op = lex_state(prev)
+    last = prev.split()[-1] if prev.split() else ""
+    if trailing_op:
+        return "join", " "
+    if depth > 0:
+        return "join", " "
+    if quote:
+        return "join", "" if prev[-1:] in "-/" else " "
+    if starts_command(nxt):
+        return "break", None
+    if nxt.startswith(("/", "./")) and "/" in last and last not in BARE:
+        # A hard wrap inside a path: "/tmp/opencode" + "/session-report.json".
+        return "join", ""
+    if last in BARE:
+        return "join", " "
+    if prev[-1:] in NOSPACE_END:
+        return "join", ""
+    return "join", " "
+
+
+def normalize(text: str):
+    """Strip fences, markers, row padding and gutter indents; drop blank rows."""
     lines = []
     for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        line = raw.rstrip(" \t")
-        if line.lstrip().startswith(("```", "~~~")):
+        line = raw.strip()
+        if not line or FENCE.match(line):
             continue
-        stripped = line.lstrip()
-        for m in MARKERS:
-            if stripped.startswith(m + " "):
-                line = stripped[len(m) + 1:]
+        if line in STANDALONE_MARKERS:
+            continue
+        for marker in PREFIX_MARKERS:
+            if line.startswith(marker + " "):
+                line = line[len(marker) + 1:].strip()
                 break
-        lines.append(line)
-    while lines and not lines[0]:
-        lines.pop(0)
-    while lines and not lines[-1]:
-        lines.pop()
-    indents = [len(l) - len(l.lstrip()) for l in lines if l.strip()]
-    dedent = min(indents) if indents else 0
-    if dedent:
-        lines = [l[dedent:] if l.strip() else "" for l in lines]
+        if line:
+            lines.append(line)
+    return lines
 
+
+def truncated(lines) -> bool:
+    return any(TRUNCATED.search(line) for line in lines)
+
+
+def repair(text: str):
+    """Return (repaired_text, warnings). Truncated pastes are left unjoined."""
+    lines = normalize(text)
+    if truncated(lines):
+        return "\n".join(lines), ["truncated: harness dropped text; kept raw"]
     out = []
     for line in lines:
         if not out:
             out.append(line)
             continue
-        prev = out[-1]
-        if not line.strip() or not prev.strip():
-            out.append(line)
-            continue
-        nxt = line.lstrip()
-        first_word = nxt.split(" ")[0]
-        prev_last_token = prev.split(" ")[-1]
-        no_space = is_pathish(prev) and nxt.startswith(("/", ".", "~"))
-        join = no_space or any([
-            nxt.startswith("-"),
-            prev.rstrip().endswith(OPEN_OPS),
-            prev_last_token.startswith("-") and len(prev_last_token) > 1,
-            unbalanced(prev),
-            not known_cmd(first_word) and not first_word.startswith(LEAD_TOKEN),
-        ])
-        if join:
-            prev = prev.rstrip()
-            if prev.endswith("\\"):
-                prev = prev[:-1].rstrip() + " "
-            sep = "" if no_space else " "
-            out[-1] = prev + sep + nxt
+        action, sep = decide(out[-1], line)
+        if action == "join":
+            out[-1] = out[-1] + sep + line
         else:
             out.append(line)
-    return "\n".join(out)
+    return "\n".join(out), []
+
+
+def fish_syntax_ok(text: str) -> bool:
+    result = subprocess.run(["fish", "--no-config", "--no-execute", "-c", text],
+                            capture_output=True, text=True)
+    return result.returncode == 0
 
 
 def expectation(path: str):
@@ -109,31 +162,58 @@ def expectation(path: str):
     cmd = ("scripts/check session.blood 6 && blood test session_tests.blood --filter "
            "'attach from 0 receives output' --fail-fast --verbose --report json "
            "--out /tmp/opencode/session-report.json")
+    three = (
+        "pwd\n"
+        "printf 'WRAP-OK [%s] [%s] [%s]\\n' "
+        "'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron "
+        "pi rho sigma tau upsilon phi chi psi omega' "
+        "'hyphen-split-token-that-is-deliberately-long-enough-to-wrap-across-two-terminal-rows' "
+        "'/tmp/opencode/paste-probe/project/session-report-with-a-very-long-file-name.json'\n"
+        "printf 'THREE-OK\\n'"
+    )
     return {
         "fx-oc-80.txt": cmd,
         "fx-cx-hard-80.txt": cmd,
         "fx-ls.txt": "ls x.md",
         "fx-two-cmds.txt": "cd /tmp\ngit clone https://example.com/x.git",
+        "fx-oc-live.txt": three,
+        "fx-cx-live.txt": three,
+        "fx-cc-live.txt": three,
     }.get(base, None)
 
 
 def main():
+    if sys.argv[1:] == ["--stdin"]:
+        text, warnings = repair(sys.stdin.read())
+        for warning in warnings:
+            print(f"# {warning}", file=sys.stderr)
+        print(text)
+        return 0
     bad = 0
     for path in sys.argv[1:]:
         text = open(path, encoding="utf-8").read()
-        got = repair(text)
+        got, warnings = repair(text)
         want = expectation(path)
         ok = want is None or got == want
-        print(f"== {os.path.basename(path)}: {'PASS' if ok else 'FAIL'}")
+        label = "PASS"
+        if warnings:
+            label = "WARN"
+        elif not ok:
+            label = "FAIL"
+            bad += 1
+        print(f"== {os.path.basename(path)}: {label}")
         for line in got.split("\n"):
             print(f"   {line}")
+        for warning in warnings:
+            print(f"   {warning}")
         if not ok:
-            bad += 1
             print(f"   want: {want!r}")
             print(f"   got : {got!r}")
-        if want and want.count("\n") == 0:
-            r = subprocess.run(["bash", "-n", "-c", got], capture_output=True, text=True)
-            print(f"   bash -n: {'ok' if r.returncode == 0 else r.stderr.strip()[:120]}")
+        if not warnings:
+            check = fish_syntax_ok(got)
+            print(f"   fish -n: {'ok' if check else 'FAILED'}")
+            if not check:
+                bad += 1
     return 1 if bad else 0
 
 
