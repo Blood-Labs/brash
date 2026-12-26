@@ -1,8 +1,330 @@
-/// Temporary contract tests for the `lang.tokens` Phase 0 stub. The `lexer` card
-/// owns this file and replaces the stub assertion with lexer behavior tests.
+/// Behavior tests for `lang.tokens`, the fish lexer used by highlighting and
+/// completion. Every assertion speaks in source spans: the token text is the slice
+/// `src[start..end]`, so a test failure shows exactly which bytes were misread.
+///
+/// Fish behavior was checked with `fish --no-config -c`: `#` is a comment only at a
+/// token boundary, `&` is a word byte unless a delimiter follows it, `;` and `|` always
+/// separate words, backslash-newline joins lines, and double quotes treat only `\\`,
+/// `\"`, `\$` and backslash-newline as escapes.
 namespace lang.lex_tests
 
-test "tokens stub returns no tokens for non-empty source until implemented" {
-    let tokens: Vec<lang.Token> = lang.tokens("echo hi")
-    assert tokens.is_empty()
+priv fn texts(src: str) -> Vec<str> {
+    let toks: Vec<lang.Token> = lang.tokens(src)
+    let out: Vec<str> = []
+    for t in toks {
+        out.push(src[t.start..t.end].clone())
+    }
+    out
+}
+
+priv fn kinds(src: str) -> Vec<lang.TokenKind> {
+    let toks: Vec<lang.Token> = lang.tokens(src)
+    let out: Vec<lang.TokenKind> = []
+    for t in toks {
+        out.push(t.kind)
+    }
+    out
+}
+
+/// The whole property the highlighter and completer rely on: every token is a
+/// non-empty, ordered, non-overlapping byte span fully inside the source.
+priv fn spans_are_safe(src: str) -> bool {
+    let toks: Vec<lang.Token> = lang.tokens(src)
+    let n: u64 = src.len()
+    let prev: u64 = 0u64
+    let ok: bool = true
+    for t in toks {
+        if t.start >= t.end || t.end > n || t.start < prev {
+            ok = false
+        }
+        prev = t.end
+    }
+    ok
+}
+
+test "empty source yields no tokens" {
+    let toks: Vec<lang.Token> = lang.tokens("")
+    assert toks.is_empty()
+    assert spans_are_safe("")
+}
+
+test "whitespace-only source yields no tokens" {
+    assert lang.tokens("  \t\n  ").is_empty()
+    assert spans_are_safe("  \t\n  ")
+}
+
+test "plain command and parameter get command and param kinds" {
+    let toks: Vec<lang.Token> = lang.tokens("echo hi")
+    assert texts("echo hi") == ["echo", "hi"]
+    assert kinds("echo hi") == [.Command, .Param]
+    assert toks.len() == 2u64
+    assert toks[0].start == 0u64 && toks[0].end == 4u64
+    assert toks[1].start == 5u64 && toks[1].end == 7u64
+}
+
+test "options after a command are option tokens" {
+    assert texts("ls -la --all") == ["ls", "-la", "--all"]
+    assert kinds("ls -la --all") == [.Command, .Option, .Option]
+}
+
+test "a lone dash is a parameter, not an option" {
+    assert texts("echo - -x") == ["echo", "-", "-x"]
+    assert kinds("echo - -x") == [.Command, .Param, .Option]
+}
+
+test "keywords are keyword only at command position" {
+    assert texts("if true; end") == ["if", "true", ";", "end"]
+    assert kinds("if true; end") == [.Keyword, .Command, .Operator, .Keyword]
+    assert texts("echo if") == ["echo", "if"]
+    assert kinds("echo if") == [.Command, .Param]
+    assert kinds("not true") == [.Keyword, .Command]
+    assert kinds("time echo hi") == [.Keyword, .Command, .Param]
+}
+
+test "comment runs from a token boundary to the end of the line" {
+    assert texts("echo a # note\nb") == ["echo", "a", "# note", "b"]
+    assert kinds("echo a # note\nb") == [.Command, .Param, .Comment, .Command]
+}
+
+test "a hash inside a word is literal" {
+    assert texts("echo a#b") == ["echo", "a#b"]
+    assert kinds("echo a#b") == [.Command, .Param]
+    assert texts("echo a;#b") == ["echo", "a", ";", "#b"]
+    assert kinds("echo a;#b") == [.Command, .Param, .Operator, .Comment]
+    assert texts("echo a'b'#c") == ["echo", "a", "'b'", "#c"]
+    assert kinds("echo a'b'#c") == [.Command, .Param, .Quote, .Param]
+}
+
+test "single quotes keep their contents and delimiters in one token" {
+    assert texts("echo 'a b'") == ["echo", "'a b'"]
+    assert kinds("echo 'a b'") == [.Command, .Quote]
+    assert texts("echo 'a\\nb'") == ["echo", "'a\\nb'"]
+}
+
+test "single-quote escapes split the quote token" {
+    assert texts("echo 'a\\'b'") == ["echo", "'a", "\\'", "b'"]
+    assert kinds("echo 'a\\'b'") == [.Command, .Quote, .Escape, .Quote]
+}
+
+test "unterminated single quote is an error token to end of source" {
+    let toks: Vec<lang.Token> = lang.tokens("echo 'a")
+    assert kinds("echo 'a") == [.Command, .Error]
+    assert toks[1].start == 5u64 && toks[1].end == 7u64
+    assert spans_are_safe("echo 'a")
+}
+
+test "double quotes keep literal backslash sequences" {
+    assert texts("echo \"a b\"") == ["echo", "\"a b\""]
+    assert kinds("echo \"a b\"") == [.Command, .Quote]
+    assert texts("echo \"a\\nb\"") == ["echo", "\"a\\nb\""]
+    assert kinds("echo \"a\\nb\"") == [.Command, .Quote]
+}
+
+test "double-quote escapes split the quote token" {
+    assert texts("echo \"a\\\"b\"") == ["echo", "\"a", "\\\"", "b\""]
+    assert kinds("echo \"a\\\"b\"") == [.Command, .Quote, .Escape, .Quote]
+    assert texts("echo \"a\\\\b\"") == ["echo", "\"a", "\\\\", "b\""]
+    assert texts("echo \"\\$$x\"") == ["echo", "\"", "\\$$", "x\""]
+    assert kinds("echo \"\\$$x\"") == [.Command, .Quote, .Escape, .Quote]
+}
+
+test "unterminated double quote is an error token to end of source" {
+    let toks: Vec<lang.Token> = lang.tokens("echo \"a")
+    assert kinds("echo \"a") == [.Command, .Error]
+    assert toks[1].start == 5u64 && toks[1].end == 7u64
+    assert spans_are_safe("echo \"a")
+}
+
+test "unquoted fish escapes are one escape token each" {
+    let src: str = "echo \\n \\t \\e \\x41 \\u0041 \\U00000041 \\101"
+    assert texts(src) == ["echo", "\\n", "\\t", "\\e", "\\x41", "\\u0041", "\\U00000041", "\\101"]
+    assert kinds(src) == [
+        .Command, .Escape, .Escape, .Escape, .Escape, .Escape, .Escape, .Escape,
+    ]
+}
+
+test "unknown escape consumes one character" {
+    assert texts("echo \\z") == ["echo", "\\z"]
+    assert kinds("echo \\z") == [.Command, .Escape]
+}
+
+test "multibyte character after a backslash is one escape token" {
+    assert texts("echo \\é") == ["echo", "\\é"]
+    assert kinds("echo \\é") == [.Command, .Escape]
+}
+
+test "a malformed hex escape is an error token and the lexer continues" {
+    assert texts("echo \\xZZ") == ["echo", "\\x", "ZZ"]
+    assert kinds("echo \\xZZ") == [.Command, .Error, .Param]
+    assert texts("echo \\u") == ["echo", "\\u"]
+    assert kinds("echo \\u") == [.Command, .Error]
+}
+
+test "a lone trailing backslash is an error token" {
+    assert texts("echo a\\") == ["echo", "a", "\\"]
+    assert kinds("echo a\\") == [.Command, .Param, .Error]
+    assert spans_are_safe("echo a\\")
+}
+
+test "line continuation joins lines without ending the command" {
+    let src: str = "echo hi \\\nworld"
+    assert texts(src) == ["echo", "hi", "\\\n", "world"]
+    assert kinds(src) == [.Command, .Param, .Escape, .Param]
+    let joined: str = "echo a\\\nb"
+    assert texts(joined) == ["echo", "a", "\\\n", "b"]
+    assert kinds(joined) == [.Command, .Param, .Escape, .Param]
+}
+
+test "semicolons separate commands" {
+    assert texts("echo a; echo b") == ["echo", "a", ";", "echo", "b"]
+    assert kinds("echo a; echo b") == [.Command, .Param, .Operator, .Command, .Param]
+    assert texts("echo a;; echo b") == ["echo", "a", ";", ";", "echo", "b"]
+    assert kinds("echo a;; echo b") == [.Command, .Param, .Operator, .Operator, .Command, .Param]
+}
+
+test "and and or chains are operators followed by a command" {
+    assert texts("echo a && echo b") == ["echo", "a", "&&", "echo", "b"]
+    assert kinds("echo a && echo b") == [.Command, .Param, .Operator, .Command, .Param]
+    assert texts("echo a || echo b") == ["echo", "a", "||", "echo", "b"]
+    assert kinds("echo a || echo b") == [.Command, .Param, .Operator, .Command, .Param]
+}
+
+test "ampersand is a word byte unless a delimiter follows" {
+    assert texts("echo a&echo b") == ["echo", "a&echo", "b"]
+    assert kinds("echo a&echo b") == [.Command, .Param, .Param]
+    assert texts("echo a& echo b") == ["echo", "a", "&", "echo", "b"]
+    assert kinds("echo a& echo b") == [.Command, .Param, .Operator, .Command, .Param]
+    assert texts("echo a&") == ["echo", "a", "&"]
+    assert kinds("echo a&") == [.Command, .Param, .Operator]
+}
+
+test "ampersand before pipe or redirect is an operator" {
+    assert texts("echo a&|cat") == ["echo", "a", "&|", "cat"]
+    assert kinds("echo a&|cat") == [.Command, .Param, .Operator, .Command]
+    assert texts("echo a&>f") == ["echo", "a", "&>", "f"]
+    assert kinds("echo a&>f") == [.Command, .Param, .Redirect, .Param]
+}
+
+test "pipe is an operator even without spaces" {
+    assert texts("echo a|cat") == ["echo", "a", "|", "cat"]
+    assert kinds("echo a|cat") == [.Command, .Param, .Operator, .Command]
+}
+
+test "pipe from stderr and from both streams are operators" {
+    assert texts("make 2>| cat") == ["make", "2>|", "cat"]
+    assert kinds("make 2>| cat") == [.Command, .Operator, .Command]
+    assert texts("make &| cat") == ["make", "&|", "cat"]
+    assert kinds("make &| cat") == [.Command, .Operator, .Command]
+    assert texts("make 3>| cat") == ["make", "3>|", "cat"]
+}
+
+test "write, append, no-clobber and read redirects" {
+    let src: str = "echo hi > a >> b >>? c >? d < e"
+    assert texts(src) == ["echo", "hi", ">", "a", ">>", "b", ">>?", "c", ">?", "d", "<", "e"]
+    assert kinds(src) == [
+        .Command, .Param, .Redirect, .Param, .Redirect, .Param,
+        .Redirect, .Param, .Redirect, .Param, .Redirect, .Param,
+    ]
+}
+
+test "file descriptor prefixes join the redirect token" {
+    let src: str = "echo hi 2> a 2>> b 2>? c 2< d"
+    assert texts(src) == ["echo", "hi", "2>", "a", "2>>", "b", "2>?", "c", "2<", "d"]
+    assert kinds(src) == [
+        .Command, .Param, .Redirect, .Param, .Redirect, .Param,
+        .Redirect, .Param, .Redirect, .Param,
+    ]
+}
+
+test "file descriptor duplication and closing are redirects" {
+    let src: str = "echo hi 2>&1 1>&2 2>&- <&1 2<&2"
+    assert texts(src) == ["echo", "hi", "2>&1", "1>&2", "2>&-", "<&1", "2<&2"]
+    assert kinds(src) == [
+        .Command, .Param, .Redirect, .Redirect, .Redirect, .Redirect, .Redirect,
+    ]
+    assert texts("echo hi 2>& 1") == ["echo", "hi", "2>&", "1"]
+}
+
+test "both-stream redirects cover write, append and no-clobber" {
+    let src: str = "echo hi &> f &>> g &>? h"
+    assert texts(src) == ["echo", "hi", "&>", "f", "&>>", "g", "&>?", "h"]
+    assert kinds(src) == [
+        .Command, .Param, .Redirect, .Param, .Redirect, .Param, .Redirect, .Param,
+    ]
+}
+
+test "a digit run after a word stays in the parameter" {
+    assert texts("echo hi2>f") == ["echo", "hi2", ">", "f"]
+    assert kinds("echo hi2>f") == [.Command, .Param, .Redirect, .Param]
+}
+
+test "newline and operators reset command position" {
+    let src: str = "echo a\necho b"
+    assert kinds(src) == [.Command, .Param, .Command, .Param]
+    assert kinds("echo a | cat") == [.Command, .Param, .Operator, .Command]
+}
+
+test "a redirect does not set command position" {
+    assert texts("echo > out hi") == ["echo", ">", "out", "hi"]
+    assert kinds("echo > out hi") == [.Command, .Redirect, .Param, .Param]
+}
+
+test "multibyte words keep byte spans" {
+    let src: str = "echo héllo wörld"
+    assert texts(src) == ["echo", "héllo", "wörld"]
+    let toks: Vec<lang.Token> = lang.tokens(src)
+    assert toks[0].start == 0u64 && toks[0].end == 4u64
+    assert toks[1].start == 5u64 && toks[1].end == 11u64
+    assert toks[2].start == 12u64 && toks[2].end == src.len()
+}
+
+test "tokens never fails on unbalanced quotes and operators" {
+    let corpus: Vec<str> = [
+        "'", "\"", "''", "\"\"", "'''", "\\", "\\\\", "'a\\'", "\"a\\\"",
+        "&&", "&|", "2>|", "&>", "2>&", "<&", ">>?", "<", ">", ";", "&",
+        "# c", "echo #", "echo 'a", "echo \"a", "echo \\x", "echo \\u",
+        "echo \\c", "echo a\\", "héllo", "é", "  ", "\n", "\t\r\n",
+    ]
+    for src in corpus {
+        assert spans_are_safe(src)
+    }
+}
+
+test "generated pairs of syntax pieces always yield safe spans" {
+    let pieces: Vec<str> = [
+        "echo", " ", "\n", ";", ";;", "&&", "||", "|", "&|", "2>|", ">", ">>",
+        ">>?", ">?", "<", "2>", "2>&1", "&>", "&>>", "'a b'", "\"a b\"", "\\n",
+        "\\x41", "\\", "# c", "'", "\"", "héllo", "\t", "-n", "&", "(", ")",
+    ]
+    for i in 0..pieces.len() {
+        for j in 0..pieces.len() {
+            let src: str = "${pieces[i]}${pieces[j]}"
+            assert spans_are_safe(src)
+        }
+    }
+}
+
+test "random piece sequences always yield safe spans" {
+    let pieces: Vec<str> = [
+        "echo", " ", "\n", ";", ";;", "&&", "||", "|", "&|", "2>|", ">", ">>",
+        ">>?", ">?", "<", "2>", "2>&1", "&>", "&>>", "'a b'", "\"a b\"", "\\n",
+        "\\x41", "\\u0041", "\\", "# c", "'", "\"", "héllo", "\t", "-n", "&",
+        "(", ")", "\\xZZ", "\\c", "''", "\"\"", "2>&-", "<&1",
+    ]
+    let seed: u64 = 7u64
+    let round: u64 = 0u64
+    while round < 1000u64 {
+        seed = (seed * 31u64 + 17u64) % 1000003u64
+        let count: u64 = seed % 6u64 + 1u64
+        let src: str = ""
+        let k: u64 = 0u64
+        while k < count {
+            seed = (seed * 31u64 + 17u64) % 1000003u64
+            let ix: u64 = seed % pieces.len()
+            src = "${src}${pieces[ix]}"
+            k += 1u64
+        }
+        assert spans_are_safe(src)
+        round += 1u64
+    }
 }

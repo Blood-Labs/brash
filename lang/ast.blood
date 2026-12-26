@@ -161,11 +161,7 @@ pub struct Token {
     pub end: u64,
 }
 
-/// Tokenize fish source. Never fails; malformed input yields `.Error` tokens. Phase 0
-/// stub returns no tokens. The `lexer` card replaces this body.
+/// Tokenize fish source. Never fails; malformed input yields `.Error` tokens.
 pub fn tokens(src: str) -> Vec<Token> {
-    if src.is_empty() {
-        return []
-    }
-    []
+    lang.lex.tokens(src)
 }

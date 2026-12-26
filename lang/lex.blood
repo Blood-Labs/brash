@@ -1,0 +1,436 @@
+/// Fish lexer for highlighting and completion. Pure: no system access, no parser.
+///
+/// `tokens` never fails. Every returned token is a non-empty byte span
+/// `[start, end)` inside the source, tokens come in source order and do not overlap.
+/// Whitespace and plain newlines produce no token; malformed input (an unterminated
+/// quote, an invalid `\x`/`\u`/`\U` escape, an incomplete `\c`, or a trailing
+/// backslash) produces an `.Error` token instead of a trap.
+///
+/// Fish rules confirmed by running `fish --no-config -c`:
+/// - `#` starts a comment only at a token boundary; `a#b` is one word.
+/// - `;` and `|` always end a word; `&` ends a word only when followed by a
+///   delimiter (`&`, `|`, `>`, `<`, `;`, whitespace or end of input), which is why
+///   `a&echo` is one word but `a& echo` is a background job.
+/// - In single quotes only `\'` and `\\` escape. In double quotes only `\"`, `\\`,
+///   `\$` and backslash-newline escape; `"\n"` stays a literal backslash and `n`.
+/// - An unquoted backslash newline is a line continuation: one `.Escape` token that
+///   neither ends the word nor the command.
+/// - `[fd]<`, `[fd]>`, `[fd]>>`, `[fd]>>?`, `[fd]>?`, `[fd]>&digits`,
+///   `[fd]>&-`, `[fd]<&digits`, `<&-`, `&>`, `&>>` and `&>?` are redirects.
+/// - `[fd]>|` and `&|` are stderr/both-stream pipe operators.
+namespace lang.lex
+
+/// Fish reserved words: words that may not be used as function or command names.
+/// `in` and `argparse` are deliberately absent because both can be command names.
+priv const KEYWORDS: [str; 19] = [
+    "and", "begin", "break", "builtin", "case", "command", "continue", "else",
+    "end", "exec", "for", "function", "if", "not", "or", "return", "switch",
+    "time", "while",
+]
+
+priv fn is_blank(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_octal(c: u8) -> bool {
+    c >= '0' && c <= '7'
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// A byte that always ends an unquoted word outside of `&`.
+priv fn is_word_end(c: u8) -> bool {
+    is_blank(c) || c == '\n' || c == ';' || c == '|' || c == '<' || c == '>'
+}
+
+priv fn amp_ends_word(src: str, at: u64) -> bool {
+    if at + 1u64 >= src.len() {
+        return true
+    }
+    let c: u8 = src.byte(at + 1u64)
+    c == '&' || c == '|' || c == '>' || c == '<' || c == ';' || is_word_end(c)
+}
+
+/// End of a word that has no quotes or escapes, and whether it was that simple.
+priv fn plain_word(src: str, at: u64) -> (u64, bool) {
+    let n: u64 = src.len()
+    let i: u64 = at
+    while i < n {
+        let c: u8 = src.byte(i)
+        if is_word_end(c) {
+            return (i, true)
+        }
+        if c == '\'' || c == '"' || c == '\\' {
+            return (i, false)
+        }
+        if c == '&' && amp_ends_word(src, i) {
+            return (i, true)
+        }
+        i += 1u64
+    }
+    (i, true)
+}
+
+priv fn is_keyword(src: str, at: u64, end: u64) -> bool {
+    let text: str = src[at..end]
+    for word in KEYWORDS {
+        if text == word {
+            return true
+        }
+    }
+    false
+}
+
+/// End of a comment, which runs to the next newline or to end of source.
+priv fn comment_end(src: str, at: u64) -> u64 {
+    let n: u64 = src.len()
+    let i: u64 = at + 1u64
+    while i < n && src.byte(i) != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+/// End and kind of an unquoted backslash escape. Malformed escapes stop after the
+/// backslash and the introducing byte and yield `.Error`; the lexer keeps going so a
+/// highlight can recover instead of dropping the rest of the line.
+priv fn escape_at(src: str, at: u64) -> (u64, lang.TokenKind) {
+    let n: u64 = src.len()
+    if at + 1u64 >= n {
+        return (n, .Error)
+    }
+    let c: u8 = src.byte(at + 1u64)
+    if c == '\n' {
+        return (at + 2u64, .Escape)
+    }
+    if c == 'x' || c == 'X' {
+        let j: u64 = at + 2u64
+        let digits: u64 = 0u64
+        while j < n && digits < 2u64 && is_hex(src.byte(j)) {
+            j += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 {
+            return (at + 2u64, .Error)
+        }
+        return (j, .Escape)
+    }
+    if c == 'u' {
+        let j: u64 = at + 2u64
+        let digits: u64 = 0u64
+        while j < n && digits < 4u64 && is_hex(src.byte(j)) {
+            j += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 {
+            return (at + 2u64, .Error)
+        }
+        return (j, .Escape)
+    }
+    if c == 'U' {
+        let j: u64 = at + 2u64
+        let digits: u64 = 0u64
+        while j < n && digits < 8u64 && is_hex(src.byte(j)) {
+            j += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 {
+            return (at + 2u64, .Error)
+        }
+        return (j, .Escape)
+    }
+    if is_octal(c) {
+        let j: u64 = at + 2u64
+        let digits: u64 = 1u64
+        while j < n && digits < 3u64 && is_octal(src.byte(j)) {
+            j += 1u64
+            digits += 1u64
+        }
+        return (j, .Escape)
+    }
+    if c == 'c' {
+        let next: u64 = at + 2u64
+        if next >= n || is_word_end(src.byte(next)) {
+            return (at + 2u64, .Error)
+        }
+        let ch = std.text.decode_char(src, next)
+        return (next + ch.len, .Escape)
+    }
+    let ch = std.text.decode_char(src, at + 1u64)
+    (at + 1u64 + ch.len, .Escape)
+}
+
+/// Scan one quoted word segment starting at the opening quote. Quote text and the
+/// delimiters stay together; a recognized escape inside the quotes splits the quote
+/// into separate `.Escape` tokens. Returns the end offset and whether it closed.
+priv fn scan_quote(src: str, at: u64, mut out: Vec<lang.Token>) -> (u64, bool) {
+    let n: u64 = src.len()
+    let quote: u8 = src.byte(at)
+    let local: Vec<lang.Token> = []
+    let i: u64 = at + 1u64
+    let seg: u64 = at
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == quote {
+            let end: u64 = i + 1u64
+            if end > seg {
+                local.push(lang.Token { kind: .Quote, start: seg, end: end })
+            }
+            for token in local {
+                out.push(token)
+            }
+            return (end, true)
+        }
+        if c == '\\' && i + 1u64 < n {
+            let e: u8 = src.byte(i + 1u64)
+            let escaped: bool = if quote == '\'' {
+                e == '\'' || e == '\\'
+            } else {
+                e == '"' || e == '\\' || e == '$' || e == '\n'
+            }
+            if escaped {
+                if i > seg {
+                    local.push(lang.Token { kind: .Quote, start: seg, end: i })
+                }
+                local.push(lang.Token { kind: .Escape, start: i, end: i + 2u64 })
+                seg = i + 2u64
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push(lang.Token { kind: .Error, start: at, end: n })
+    (n, false)
+}
+
+/// Kind of the first unquoted run of a word. Only the first segment at the word's
+/// start can be a command or an option; later runs are parameters.
+priv fn run_kind(src: str, from: u64, to: u64, word_start: u64, cmd: bool) -> lang.TokenKind {
+    if from != word_start {
+        return .Param
+    }
+    if cmd {
+        return .Command
+    }
+    if to - from > 1u64 && src.byte(from) == '-' {
+        return .Option
+    }
+    .Param
+}
+
+/// Scan one word starting at `start`. Quotes and escapes split it into adjacent
+/// tokens. Returns the end offset and whether command position survives (a keyword).
+priv fn scan_word(src: str, start: u64, cmd: bool, mut out: Vec<lang.Token>) -> (u64, bool) {
+    let n: u64 = src.len()
+    let (plain_end, plain) = plain_word(src, start)
+    if cmd && plain && plain_end > start && is_keyword(src, start, plain_end) {
+        out.push(lang.Token { kind: .Keyword, start: start, end: plain_end })
+        return (plain_end, true)
+    }
+    let i: u64 = start
+    let classed: bool = false
+    while i < n {
+        let c: u8 = src.byte(i)
+        if is_word_end(c) {
+            break
+        }
+        if c == '&' && amp_ends_word(src, i) {
+            break
+        }
+        if c == '\'' || c == '"' {
+            let (end, closed) = scan_quote(src, i, mut out)
+            i = end
+            classed = true
+            if !closed {
+                break
+            }
+            continue
+        }
+        if c == '\\' {
+            let (end, kind) = escape_at(src, i)
+            out.push(lang.Token { kind: kind, start: i, end: end })
+            i = end
+            classed = true
+            continue
+        }
+        let j: u64 = i
+        while j < n {
+            let b: u8 = src.byte(j)
+            if is_word_end(b) {
+                break
+            }
+            if b == '&' && amp_ends_word(src, j) {
+                break
+            }
+            if b == '\'' || b == '"' || b == '\\' {
+                break
+            }
+            j += 1u64
+        }
+        let kind: lang.TokenKind = if classed {
+            .Param
+        } else {
+            run_kind(src, i, j, start, cmd)
+        }
+        out.push(lang.Token { kind: kind, start: i, end: j })
+        classed = true
+        i = j
+    }
+    (i, false)
+}
+
+/// Redirect that starts at `<` positioned at `lt`; `start` is the fd prefix start.
+priv fn redirect_lt(src: str, lt: u64) -> u64 {
+    let n: u64 = src.len()
+    let end: u64 = lt + 1u64
+    if end < n && src.byte(end) == '&' {
+        let k: u64 = end + 1u64
+        if k < n && src.byte(k) == '-' {
+            return k + 1u64
+        }
+        let j: u64 = k
+        while j < n && is_digit(src.byte(j)) {
+            j += 1u64
+        }
+        return j
+    }
+    end
+}
+
+/// Redirect that starts at `>` positioned at `gt`; `start` is the fd prefix start.
+priv fn redirect_gt(src: str, gt: u64) -> u64 {
+    let n: u64 = src.len()
+    let end: u64 = gt + 1u64
+    if end < n && src.byte(end) == '>' {
+        let k: u64 = end + 1u64
+        if k < n && src.byte(k) == '?' {
+            return k + 1u64
+        }
+        return k
+    }
+    if end < n && src.byte(end) == '?' {
+        return end + 1u64
+    }
+    if end < n && src.byte(end) == '&' {
+        let k: u64 = end + 1u64
+        if k < n && src.byte(k) == '-' {
+            return k + 1u64
+        }
+        let j: u64 = k
+        while j < n && is_digit(src.byte(j)) {
+            j += 1u64
+        }
+        return j
+    }
+    end
+}
+
+/// Control operator or redirect at `at`. Returns `(end, kind, is_control)`; `end == at`
+/// means no operator starts here, so a word begins.
+priv fn operator_at(src: str, at: u64) -> (u64, lang.TokenKind, bool) {
+    let n: u64 = src.len()
+    let c: u8 = src.byte(at)
+    if c == ';' {
+        return (at + 1u64, .Operator, true)
+    }
+    if c == '|' {
+        if at + 1u64 < n && src.byte(at + 1u64) == '|' {
+            return (at + 2u64, .Operator, true)
+        }
+        return (at + 1u64, .Operator, true)
+    }
+    if c == '&' {
+        if at + 1u64 < n {
+            let e: u8 = src.byte(at + 1u64)
+            if e == '&' {
+                return (at + 2u64, .Operator, true)
+            }
+            if e == '|' {
+                return (at + 2u64, .Operator, true)
+            }
+            if e == '>' {
+                let end: u64 = at + 2u64
+                if end < n && src.byte(end) == '>' {
+                    let k: u64 = end + 1u64
+                    if k < n && src.byte(k) == '?' {
+                        return (k + 1u64, .Redirect, false)
+                    }
+                    return (k, .Redirect, false)
+                }
+                if end < n && src.byte(end) == '?' {
+                    return (end + 1u64, .Redirect, false)
+                }
+                return (end, .Redirect, false)
+            }
+        }
+        return (at + 1u64, .Operator, true)
+    }
+    if c == '<' {
+        return (redirect_lt(src, at), .Redirect, false)
+    }
+    if c == '>' {
+        return (redirect_gt(src, at), .Redirect, false)
+    }
+    if is_digit(c) {
+        let d: u64 = at
+        while d < n && is_digit(src.byte(d)) {
+            d += 1u64
+        }
+        if d < n && src.byte(d) == '>' {
+            if d + 1u64 < n && src.byte(d + 1u64) == '|' {
+                return (d + 2u64, .Operator, true)
+            }
+            return (redirect_gt(src, d), .Redirect, false)
+        }
+        if d < n && src.byte(d) == '<' {
+            return (redirect_lt(src, d), .Redirect, false)
+        }
+    }
+    (at, .Operator, false)
+}
+
+/// Every token in fish source. See the module comment for the exact rules.
+pub fn tokens(src: str) -> Vec<lang.Token> {
+    let n: u64 = src.len()
+    let out: Vec<lang.Token> = []
+    let i: u64 = 0u64
+    let cmd: bool = true
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '\n' {
+            i += 1u64
+            cmd = true
+            continue
+        }
+        if is_blank(c) {
+            i += 1u64
+            continue
+        }
+        if c == '#' {
+            let end: u64 = comment_end(src, i)
+            out.push(lang.Token { kind: .Comment, start: i, end: end })
+            i = end
+            continue
+        }
+        let (end, kind, control) = operator_at(src, i)
+        if end > i {
+            out.push(lang.Token { kind: kind, start: i, end: end })
+            i = end
+            if control {
+                cmd = true
+            }
+            continue
+        }
+        let (word_end, keep_cmd) = scan_word(src, i, cmd, mut out)
+        i = word_end
+        cmd = keep_cmd
+    }
+    out
+}
