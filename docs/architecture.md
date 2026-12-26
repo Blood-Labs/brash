@@ -54,7 +54,8 @@ No vendored package is modified. License and notice copies (`pkg/LICENSE`,
 `app/main.blood` accepts exactly two argument vectors:
 
 - `-c exit` — exit 0 with no output.
-- `--version` — one line beginning `brash` (`brash m0`).
+- `--version` — one line in fish's `<lowercase name>, version <version token>`
+  shape (`brash, version m0`), exit 0 with empty stderr.
 
 Everything else (`-c false`, `-c 'echo pwned'`, `--bogus`, no arguments, bare
 `-c`, extra arguments) exits nonzero with zero bytes on stdout and stderr. The

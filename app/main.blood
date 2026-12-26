@@ -3,6 +3,10 @@
 /// the argument text. There is no startup config, no `source`, and no shell.
 namespace app
 
+/// The single source of truth for `--version`. Keep fish's
+/// `<lowercase name>, version <version token>` shape exactly.
+priv const VERSION_LINE: str = "brash, version m0"
+
 priv enum Mode { SilentExit, Version, Reject }
 
 /// Pure argument dispatch. Exactly `-c exit` and `--version` are accepted; every
@@ -18,7 +22,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         .SilentExit => 0,
         .Version => {
             let ok: bool = try {
-                std.sys.Stdio.write_out("brash m0\n")?
+                std.sys.Stdio.write_out("${VERSION_LINE}\n")?
                 true
             } catch {
                 std.sys.IoError { .. } => false,

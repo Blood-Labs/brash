@@ -12,6 +12,10 @@ test "--version selects the version mode" {
     assert dispatch(args) is .Version
 }
 
+test "--version line pins fish's '<name>, version <token>' format" {
+    assert VERSION_LINE == "brash, version m0"
+}
+
 test "-c false is rejected" {
     let args: Vec<str> = ["-c", "false"]
     assert dispatch(args) is .Reject

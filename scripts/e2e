@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# End-to-end version parity: brash and fish must print the same version shape.
+#
+# Usage: scripts/e2e [-h|--help]
+#
+# Builds the probe, runs `./brash --version` and `fish --version`, and requires
+# both to match `^([a-z][a-z0-9-]*), version ([^ ]+)$` with names `brash` and
+# `fish`. Brash must exit 0 with exactly one line and empty stderr.
+# Exit codes: 0 pass, 1 failed check, 2 usage. Output is ASCII-only.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Check version-line parity between brash and fish.
+
+Usage:
+  scripts/e2e
+
+Builds `./brash` from `blood build brash.main -o ./brash`, then requires
+`./brash --version` and `fish --version` to print `<name>, version <token>`
+with names `brash` and `fish`. Exit 0 on parity, 1 on a failed check, 2 on
+usage errors.
+EOF
+}
+
+case $# in
+  0) ;;
+  1)
+    case $1 in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        printf 'e2e: unknown argument: %s\n' "$1" >&2
+        printf 'usage: scripts/e2e\n' >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    printf 'e2e: too many arguments\n' >&2
+    printf 'usage: scripts/e2e\n' >&2
+    exit 2
+    ;;
+esac
+
+cd "$(dirname "$0")/.."
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp/opencode}/brash-e2e.XXXXXX")
+cleanup() {
+  [[ -n ${tmp-} && -d ${tmp-} ]] && rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'e2e: FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+build_log=$tmp/build.log
+if ! blood build brash.main -o ./brash >"$build_log" 2>&1; then
+  sed 's/^/  /' "$build_log" >&2
+  fail "blood build brash.main -o ./brash"
+fi
+printf 'build: ok\n'
+
+brash_status=0
+brash_out=$(./brash --version 2>"$tmp/brash.err") || brash_status=$?
+[[ $brash_status -eq 0 ]] || fail "./brash --version exit $brash_status"
+[[ ! -s $tmp/brash.err ]] || fail "./brash --version wrote to stderr"
+[[ $brash_out != *$'\n'* ]] || fail "./brash --version printed more than one line"
+[[ $brash_out =~ ^([a-z][a-z0-9-]*),\ version\ ([^ ]+)$ ]] ||
+  fail "./brash --version line does not match '<name>, version <token>': '$brash_out'"
+[[ ${BASH_REMATCH[1]} == brash ]] || fail "brash version name is '${BASH_REMATCH[1]}', want 'brash'"
+brash_name=${BASH_REMATCH[1]}
+brash_version=${BASH_REMATCH[2]}
+printf 'brash: name=%s version=%s\n' "$brash_name" "$brash_version"
+
+fish_status=0
+fish_out=$(fish --version 2>"$tmp/fish.err") || fish_status=$?
+[[ $fish_status -eq 0 ]] || fail "fish --version exit $fish_status"
+[[ ! -s $tmp/fish.err ]] || fail "fish --version wrote to stderr"
+[[ $fish_out != *$'\n'* ]] || fail "fish --version printed more than one line"
+[[ $fish_out =~ ^([a-z][a-z0-9-]*),\ version\ ([^ ]+)$ ]] ||
+  fail "fish --version line does not match '<name>, version <token>': '$fish_out'"
+[[ ${BASH_REMATCH[1]} == fish ]] || fail "fish version name is '${BASH_REMATCH[1]}', want 'fish'"
+fish_name=${BASH_REMATCH[1]}
+fish_version=${BASH_REMATCH[2]}
+printf 'fish: name=%s version=%s\n' "$fish_name" "$fish_version"
+
+printf 'parity: ok (shape <name>, version <token>)\n'

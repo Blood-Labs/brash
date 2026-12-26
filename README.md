@@ -41,7 +41,7 @@ blood check                           # type/effect check
 blood test                            # 1,006 tests
 blood build brash.main -o ./brash     # probe binary
 ./brash -c exit                       # silent success, exit 0
-./brash --version                     # one line: brash m0
+./brash --version                     # one line: brash, version m0
 ```
 
 `scripts/vendor-blood-pkgs` flags:

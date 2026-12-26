@@ -133,6 +133,10 @@ stage_probe() {
   ./brash -c exit
 }
 
+stage_e2e() {
+  scripts/e2e
+}
+
 stage_pty_build() {
   mkdir -p build
   blood build ptybench.main -o build/ptybench
@@ -287,6 +291,7 @@ PY
 
 run_stage "vendor bytes" stage_vendor
 run_stage "probe repeat: blood check, blood test, build, ./brash -c exit" stage_probe
+run_stage "version parity e2e: brash and fish '<name>, version <token>'" stage_e2e
 run_stage "PTY benchmark build" stage_pty_build
 run_stage "paste fixtures" stage_paste
 info "paste: 7 fixtures pass; R10 (cc-truncated) pending M1, not a pass"
