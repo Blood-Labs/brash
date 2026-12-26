@@ -150,6 +150,8 @@ stage_pty_build() {
 stage_paste() {
   python3 tools/paste-gauntlet.py --self-test
   python3 tools/paste-gauntlet.py --gate
+  python3 tools/paste-gauntlet-selections.py --self-test
+  python3 tools/paste-gauntlet-selections.py --gate
   python3 tools/repair-prototype.py "${PASTE_FIXTURES[@]}" >"$tmp/paste.out"
   cat "$tmp/paste.out"
   local passes
@@ -301,7 +303,7 @@ run_stage "probe repeat: blood check, blood test, build, ./brash -c exit" stage_
 run_stage "version parity e2e: brash and fish '<name>, version <token>'" stage_e2e
 run_stage "PTY benchmark build" stage_pty_build
 run_stage "paste fixtures" stage_paste
-info "paste: 7 fixtures pass + 1 truncation WARN kept raw; gauntlet green; review candidates are exposed by tools/repair-prototype.py (no shell UI yet)"
+info "paste: 7 fixtures pass + 1 truncation WARN kept raw; gauntlet and 35-selection reachability gates green; review candidates are exposed by tools/repair-prototype.py (no shell UI yet)"
 run_stage "startup benchmark: 4 groups x 30 runs" stage_startup
 run_stage "interactive benchmark: 2 shells x 30 runs" stage_interactive
 run_stage "baseline validation and install" stage_baselines

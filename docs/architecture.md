@@ -17,9 +17,11 @@ that a PTY harness can measure fish startup and interactive latency reproducibly
 | `pkg/` | Vendored Blood packages from the pin (see below). |
 | `std/rt/term_exit/` | Vendored runtime sources required by `pkg/terminal/exit_ir_audit_tests.blood`; not a workspace member and not linked into either binary. |
 | `scripts/vendor-blood-pkgs` | Re-vendors from one commit object, verifies every byte, refuses to overwrite a differing tree. |
-| `scripts/gate` | Runs every M0 check, including the paste gauntlet, and regenerates `bench/baselines/`. |
+| `scripts/gate` | Runs every M0 check, including both paste gauntlets, and regenerates `bench/baselines/`. |
 | `tools/repair-prototype.py` | Python draft of the smart-paste joiner and the `analyze(raw)` review contract. |
 | `tools/paste-gauntlet.py` | Frozen 51-check scorer for the joiner over `brash-paste-replay.zip` and `fixtures/paste/`. |
+| `tools/paste-gauntlet-selections.py` | Live 35-selection reachability scorer for `analyze(copy)`; independent of the 51-check gauntlet and verified against the bundle's SHA256SUMS. |
+| `tools/paste-gauntlet-selections-tests.py` | 19 tty-free tests for the selection scorer's report, verdict, and corpus handling. |
 | `fixtures/paste/` | Paste fixtures: seven expected texts and one truncation WARN kept byte-exact. |
 | `build/`, `/brash` | Local outputs, ignored by Git. |
 | `bench/baselines/` | Retained startup JSON and interactive JSONL from the last passing gate. |
@@ -118,8 +120,15 @@ will consume:
   anything. A warned paste or any multi-row paste requires review; a clean
   single-row identity does not.
 - `candidates` — every reachable boundary variant (space, no space, newline).
-  A warned paste offers only `raw`; enumeration stops at 256 strings. Row
-  normalization loses indentation, so no candidate re-adds it.
+  A warned paste offers only `raw`; enumeration stops at 256 strings. Two row
+  sets feed it: the fully trimmed baseline rows (`normalize_rows(raw, 0)`), then
+  a gutter-preserving set (`normalize_rows(raw, GUTTER)` with `GUTTER` = 2) whose
+  variants are appended after the baseline candidates, deduplicated and bounded
+  by the room left in the cap. A terminal copy pads continuation rows with a
+  two-space gutter, so stripping only that gutter keeps the author's own
+  indentation and relative row indentation reachable. All 35 recorded selection
+  originals are reachable in both the Python prototype and the Blood `core`
+  package.
 
 Truncation is checked on the untouched paste before normalization: an ellipsis
 means the harness dropped text, so the raw bytes win. The suggested `text` must
@@ -139,12 +148,15 @@ path exists yet.
 index, so recognition never reads the shell's real command table. Public API:
 
 - `truncated(raw)` — harness-truncation check on the untouched paste.
-- `normalize(raw)` — row splitting and copy cleanup.
+- `normalize(raw)` — row splitting and copy cleanup (fully trimmed baseline).
+- `normalize_rows(raw, gutter)` — the same cleanup with a capped leading-space
+  gutter; `GUTTER` = 2 keeps indentation beyond the terminal's padding.
 - `decide(prev, next, index)` — one boundary, given the caller's command index.
 - `repair(raw, index)` — the suggested text plus warnings.
 - `analyze(raw, index)` — the review contract: exact `raw`, `text`,
   `warnings`, `review`, and `candidates` (every reachable boundary variant,
-  baseline first, capped at `CANDIDATE_CAP` = 256 strings).
+  fully trimmed baseline first, then gutter-preserving variants, capped at
+  `CANDIDATE_CAP` = 256 strings).
 
 The parser gate, shell UI, Enter path and executor wiring are deliberately not
 here: `core` cannot run fish or anything else, and the parser check still lives
@@ -181,6 +193,10 @@ python3 tools/paste-gauntlet.py --gate
 python3 tools/paste-gauntlet.py --baseline-check   # historical G0 proof only
 python3 tools/paste-gauntlet-tests.py
 
+python3 tools/paste-gauntlet-selections.py --self-test
+python3 tools/paste-gauntlet-selections.py --gate
+python3 tools/paste-gauntlet-selections-tests.py
+
 bbench -w 3 -r 30 --no-verify --json bench/baselines/startup.json \
   -n fish-bare 'fish --no-config -c exit' \
   -n fish-config 'fish -c exit' \
@@ -202,11 +218,22 @@ subject. `--baseline-check` is the historical G0 proof: it reproduces the frozen
 26/51 score of prototype `b9e433b`/`fa52bf9` and reports a stale subject digest
 after an accepted fix. It is not part of `scripts/gate`.
 
-After the `core` port `blood test` runs 1026 tests (19 of them in
-`core/repair_tests.blood`), and `blood check` covers the new member. The
-joiner's 51-check evidence still comes from the Python prototype:
-`tools/paste-gauntlet.py --gate` scores `tools/repair-prototype.py`, not
-`core/repair.blood`, and no Blood gate exists yet.
+`paste-gauntlet-selections.py --gate` exits 0 only when all 35 recorded
+selections keep their exact `raw`, demand review when due, and expose the
+recorded `original` among the candidates. Its `--self-test` verifies the bundle
+checksums and the scorer's own verdict logic without loading the subject; the
+pass count is always live, never a stored baseline. The two scorers are
+independent on purpose: the 51-check gauntlet scores boundary behavior, while the
+selection scorer scores reachability over the replay corpus.
+
+After the `core` port and G10 Blood parity, `blood test` runs 1036 tests (29 of
+them in `core/repair_tests.blood`), and `blood check` covers the new member. The
+Blood core now mirrors the prototype's `normalize_rows(raw, gutter)`, `GUTTER` =
+2 gutter-preserving row set and 256-candidate cap, so all 35 selection originals
+are reachable there too. The joiner's 51-check evidence still comes from the
+Python prototype: `tools/paste-gauntlet.py --gate` scores
+`tools/repair-prototype.py`, not `core/repair.blood`, and no Blood gate exists
+yet; the 35-selection scorer likewise scores the Python subject.
 
 When `bbench` is not on `PATH`, the gate builds `bbench.main` from the same pinned
 object in an isolated checkout under `/tmp/opencode/brash-gate-bbench-<pin>`:
@@ -220,9 +247,10 @@ read through `git archive`.
 `scripts/gate` stops at the first failure and exits 1; usage errors exit 2.
 Progress and captured command output go to stderr, verdict lines to stdout.
 Stages: vendor bytes, probe repeat (`blood check`, `blood test`, build, run),
-PTY build, paste (gauntlet `--self-test` and `--gate`, then seven PASS lines,
-two distinct control commands, non-empty truncated fixture), startup benchmark,
-interactive benchmark, and baseline validation plus install. Validation runs
+PTY build, paste (gauntlet `--self-test` and `--gate`, selection scorer
+`--self-test` and `--gate`, then seven PASS lines, two distinct control
+commands, non-empty truncated fixture), startup benchmark, interactive
+benchmark, and baseline validation plus install. Validation runs
 before any copy, so a failed run leaves the prior `bench/baselines/` files
 untouched. `--plain` is ASCII-only; `--details` echoes each stage's captured
 output.
