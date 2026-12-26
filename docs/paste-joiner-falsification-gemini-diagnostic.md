@@ -1,8 +1,8 @@
 # brash — paste joiner falsification (Gemini diagnostic)
 
 Paste this whole message into Gemini (deep research if it is available), attach
-the eight files from the folder below, and answer the numbered asks. Where you
-cannot verify something on the web, write "unverified" instead of guessing.
+the other nine files from the folder below, and answer the numbered asks. Where
+you cannot verify something on the web, write "unverified" instead of guessing.
 
 ## Question
 
@@ -30,7 +30,7 @@ cannot verify something on the web, write "unverified" instead of guessing.
 
 ## Current setup
 
-Measured 2026-12-25T20:51:00-05:00 (America/Toronto). One machine; indicative,
+Measured 2026-12-25T21:51:00-05:00 (America/Toronto). One machine; indicative,
 not portable.
 
 | Field | Value |
@@ -85,25 +85,29 @@ Known limits and one known defect:
 ## Files to attach for context
 
 Folder:
-[/tmp/opencode/web-handoff-paste-joiner-pIaEu7](file:///tmp/opencode/web-handoff-paste-joiner-pIaEu7)
+[/tmp/opencode/web-handoff-paste-joiner-7NpKwM](file:///tmp/opencode/web-handoff-paste-joiner-7NpKwM)
 
-1. `01-joiner-brief.md` — sanitized brief: rules in full, what counts as a
+The folder holds 10 files: `01-paste-joiner-prompt.md` (this prompt) plus the
+nine files below.
+
+1. `02-joiner-brief.md` — sanitized brief: rules in full, what counts as a
    command start, fixture expectations, measured facts, known limits. Read first.
    Source: written for this handoff.
-2. `02-repair-prototype.py` — the joiner. `decide()` holds P2–P4 in check order;
+2. `03-repair-prototype.py` — the joiner. `decide()` holds P2–P4 in check order;
    `normalize()` holds P1. Source: `~/coding/brash/tools/repair-prototype.py`.
-3. `03-fixtures-and-results.txt` — all eight fixtures with visible whitespace
-   (repr per row), then the joiner output and exit status. Source: generated from
-   `~/coding/brash/fixtures/paste/`.
-4. `04-capture-opencode-80x60.txt` — emulated OpenCode rows for the same reply;
+3. `04-fixtures-visible.txt` — all eight fixtures with visible whitespace
+   (repr per row). Source: generated from `~/coding/brash/fixtures/paste/`.
+4. `05-joiner-results.txt` — the joiner output and exit status over those
+   fixtures. Source: `python3 tools/repair-prototype.py fixtures/paste/*.txt`.
+5. `06-capture-opencode-80x60.txt` — emulated OpenCode rows for the same reply;
    `·` is a space, `¬` a terminal soft wrap. Source: headless PTY capture.
-5. `05-copy-opencode-80x60.txt` — what a kitty-style copy of that reply holds.
+6. `07-copy-opencode-80x60.txt` — what a kitty-style copy of that reply holds.
    Source: same capture.
-6. `06-capture-codex-80x60.txt` — emulated Codex raw-mode rows; soft wraps marked.
+7. `08-capture-codex-80x60.txt` — emulated Codex raw-mode rows; soft wraps marked.
    Source: headless PTY capture; account quota percentages redacted.
-7. `07-copy-codex-80x60.txt` — the same Codex reply as copied; soft wraps joined.
+8. `09-copy-codex-80x60.txt` — the same Codex reply as copied; soft wraps joined.
    Source: same capture; percentages redacted.
-8. `08-web-review-triage.md` — holes the previous external review confirmed on
+9. `10-web-review-triage.md` — holes the previous external review confirmed on
    the older rule chain. Source: `~/coding/brash/docs/web-review-triage-paste-back.md`.
 
 ## What to calculate
@@ -149,7 +153,7 @@ wrapped continuation row that starts with a word which is also a command
 (`test`, `printf`, `git`) after a complete row, which P4 would split into a
 second command that runs on Enter?
 
-Reuse boundary: this snapshot is 2026-12-25 and matches commit `b9e433b`. If the
-decision holds, append later evidence to this file. If the decision changes, for
-example repair gains a confirm step or moves to the clipboard layer, write a new
-diagnostic file instead.
+Reuse boundary: this snapshot is 2026-12-25T21:51-05:00 and the joiner matches
+commit `b9e433b`. If the decision holds, append later evidence to this file. If
+the decision changes, for example repair gains a confirm step or moves to the
+clipboard layer, write a new diagnostic file instead.
