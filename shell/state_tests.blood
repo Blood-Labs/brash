@@ -1,0 +1,45 @@
+/// Contract tests for the Phase 0 `shell` surface: `Io`, `Flow`, `Scope`, `Shell`,
+/// and the `eval`/`run_builtin`/`Shell.get`/`Shell.set` stubs.
+///
+/// These tests pin the stubs. The `eval` and `builtins-core` cards replace the
+/// stub assertions with behavior tests when they implement the functions.
+namespace shell.state_tests
+
+test "Io holds the three standard descriptors" {
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    assert io.stdin == 0i32 && io.stdout == 1i32 && io.stderr == 2i32
+}
+
+test "Flow names every way a block can end" {
+    let flows: Vec<shell.Flow> = [.Normal, .Break, .Continue, .Return, .Exit]
+    assert flows.len() == 5u64
+}
+
+test "Scope names every variable scope" {
+    let scopes: Vec<shell.Scope> = [.Local, .Function, .Global, .Universal]
+    assert scopes.len() == 4u64
+}
+
+test "a new shell starts with status zero and no variables" {
+    let sh: shell.Shell = shell.Shell.new()
+    assert sh.status == 0i32
+    let path: Vec<str> = shell.Shell.get(sh, "PATH")
+    assert path.is_empty()
+}
+
+test "get returns an empty value for an unknown name" {
+    let sh: shell.Shell = shell.Shell.new()
+    assert shell.Shell.get(sh, "BRASH_UNSET_NAME").is_empty()
+}
+
+test "set accepts every scope with and without export" {
+    let sh: shell.Shell = shell.Shell.new()
+    let scopes: Vec<shell.Scope> = [.Local, .Function, .Global, .Universal]
+    for scope in scopes {
+        let values: Vec<str> = ["1"]
+        shell.Shell.set(mut sh, "BRASH_CONTRACT", values, .Some(scope), .Some(true))
+        let plain: Vec<str> = ["2"]
+        shell.Shell.set(mut sh, "BRASH_CONTRACT", plain, .Some(scope), .None)
+    }
+    assert sh.status == 0i32
+}

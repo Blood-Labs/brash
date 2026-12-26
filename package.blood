@@ -5,6 +5,7 @@ Package {
     src: "app"
     entry: "brash.main"
     caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Clock, .Scheduler]
+    deps: [Dep { name: "lang" }, Dep { name: "shell", caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty] }]
     ffi: Ffi {
         symbols: ["kill", "tcgetpgrp", "tcsetpgrp"]
     }

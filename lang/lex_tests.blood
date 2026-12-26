@@ -1,0 +1,8 @@
+/// Temporary contract tests for the `lang.tokens` Phase 0 stub. The `lexer` card
+/// owns this file and replaces the stub assertion with lexer behavior tests.
+namespace lang.lex_tests
+
+test "tokens stub returns no tokens for non-empty source until implemented" {
+    let tokens: Vec<lang.Token> = lang.tokens("echo hi")
+    assert tokens.is_empty()
+}

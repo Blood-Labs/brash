@@ -1,0 +1,10 @@
+/// `shell`: system access for brash. Job control, variables, evaluation and builtins.
+/// The Phase 0 stubs below return exit 2 until the `eval` and `builtins-core` cards
+/// replace them.
+Package {
+    name: "shell"
+    src: "."
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [Dep { name: "lang" }]
+}

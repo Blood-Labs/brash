@@ -1,0 +1,11 @@
+/// Temporary contract tests for the `shell.eval` Phase 0 stub. The `eval` card
+/// owns this file and replaces the stub assertion with evaluation tests.
+namespace shell.eval_tests
+
+test "eval stub refuses with exit 2 until implemented" {
+    let sh: shell.Shell = shell.Shell.new()
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    let block: lang.Block = lang.Block { jobs: [] }
+    let code: i32 = shell.eval(mut sh, block, io)
+    assert code == 2i32
+}

@@ -1,0 +1,77 @@
+/// Shell state and the execution contract.
+///
+/// `eval`, `run_builtin` and `Shell.get`/`Shell.set` are Phase 0 stubs. The `eval`
+/// card replaces `eval`; `builtins-core` replaces `run_builtin` and the variable
+/// accessors. Both edit this file through the plan's Shared wiring list. Signatures
+/// are frozen: change them here and in `plans/fish-parity.md` together.
+namespace shell
+
+/// The three descriptors a command runs with.
+@derive(Copy, std.Eq)
+pub struct Io {
+    pub stdin: i32,
+    pub stdout: i32,
+    pub stderr: i32,
+}
+
+/// How a block stops early.
+@derive(Copy, std.Eq)
+pub enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return,
+    Exit,
+}
+
+/// Variable scope for `set`.
+@derive(Copy, std.Eq)
+pub enum Scope {
+    Local,
+    Function,
+    Global,
+    Universal,
+}
+
+/// Shell state. Grows as later cards land; `status` is `$status`, set after each job.
+pub struct Shell {
+    pub status: i32,
+}
+
+/// A fresh shell: status 0, no variables.
+pub fn Shell.new() -> Shell {
+    Shell { status: 0i32 }
+}
+
+/// Run a parsed block. Phase 0 stub: returns exit 2 without running anything.
+pub fn eval(mut sh: Shell, block: lang.Block, io: Io) -> i32 {
+    let _ = sh
+    let _ = block
+    let _ = io
+    2i32
+}
+
+/// Run a builtin by name, or `.None` when `argv[0]` is not a builtin. Phase 0 stub:
+/// every name is reported as an unsupported builtin and returns exit 2.
+pub fn run_builtin(mut sh: Shell, argv: Vec<str>, io: Io) -> Option<i32> {
+    let _ = sh
+    let _ = argv
+    let _ = io
+    .Some(2i32)
+}
+
+/// Read a variable's values, or an empty list when unset. Phase 0 stub.
+pub fn Shell.get(sh: Shell, name: str) -> Vec<str> {
+    let _ = sh
+    let _ = name
+    []
+}
+
+/// Set a variable's values. Phase 0 stub: accepts the call and changes nothing.
+pub fn Shell.set(mut sh: Shell, name: str, values: Vec<str>, scope: Option<Scope>, export: Option<bool>) {
+    let _ = sh
+    let _ = name
+    let _ = values
+    let _ = scope
+    let _ = export
+}

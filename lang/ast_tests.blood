@@ -1,0 +1,110 @@
+/// Contract tests for the Phase 0 `lang` surface: every type in the parse contract
+/// constructs with the documented payload, and the `parse`/`tokens` stubs report the
+/// feature as unimplemented instead of trapping.
+///
+/// These tests pin the stubs. The `lexer` and `parser` cards replace the stub
+/// assertions with behavior tests when they implement `lang.tokens` and `lang.parse`.
+namespace lang.ast_tests
+
+priv fn empty_block() -> lang.Block {
+    lang.Block { jobs: [] }
+}
+
+test "Word carries parts and a half-open source span" {
+    let text: lang.Part = .Text { text: "echo", quoted: false }
+    let word: lang.Word = lang.Word { parts: [text], start: 0u64, end: 4u64 }
+    assert word.parts.len() == 1u64
+    assert word.end - word.start == 4u64
+}
+
+test "every Part variant carries the contract payload" {
+    let word: lang.Word = lang.Word { parts: [.Text { text: "x", quoted: true }], start: 0u64, end: 1u64 }
+    let slice: lang.Slice = lang.Slice { from: .None, to: .None, range: false }
+    let var: lang.Part = .Var { name: "HOME", depth: 2u64, slices: [slice], quoted: false }
+    let cmd: lang.Part = .Cmd { body: empty_block(), slices: [], quoted: false }
+    let brace: lang.Part = .Brace { items: [word] }
+    let home: lang.Part = .Home { user: "kevin" }
+    let parts: Vec<lang.Part> = [var, cmd, brace, .Star, .StarStar, .Question, home]
+    assert parts.len() == 7u64
+}
+
+test "Slice distinguishes an index from a range" {
+    let word: lang.Word = lang.Word { parts: [], start: 0u64, end: 0u64 }
+    let index: lang.Slice = lang.Slice { from: .None, to: .None, range: false }
+    let range: lang.Slice = lang.Slice { from: .Some(word), to: .None, range: true }
+    assert !index.range && range.range
+}
+
+test "Redirect covers every redirection operator" {
+    let target: lang.Word = lang.Word { parts: [], start: 0u64, end: 0u64 }
+    let redirects: Vec<lang.Redirect> = [
+        lang.Redirect { fd: 1i32, op: .Read, target: .Some(target) },
+        lang.Redirect { fd: 1i32, op: .Write, target: .None },
+        lang.Redirect { fd: 1i32, op: .Append, target: .None },
+        lang.Redirect { fd: 1i32, op: .NoClobber, target: .None },
+        lang.Redirect { fd: 2i32, op: .Dup, target: .None },
+        lang.Redirect { fd: 3i32, op: .Close, target: .None },
+    ]
+    assert redirects.len() == 6u64
+    assert redirects[0].fd == 1i32 && redirects[5].fd == 3i32
+}
+
+test "Node covers every statement form" {
+    let word: lang.Word = lang.Word { parts: [], start: 0u64, end: 0u64 }
+    let assign: lang.Assign = lang.Assign { name: "PATH", value: word.clone() }
+    let arm: lang.Arm = lang.Arm { cond: empty_block(), body: empty_block() }
+    let case: lang.Case = lang.Case { patterns: [word.clone()], body: empty_block() }
+    let nodes: Vec<lang.Node> = [
+        .Simple { assigns: [assign], words: [] },
+        .Begin { body: empty_block() },
+        .If { arms: [arm], other: empty_block() },
+        .While { cond: empty_block(), body: empty_block() },
+        .For { name: "x", items: [], body: empty_block() },
+        .Switch { value: word, cases: [case] },
+        .Function { header: [], body: empty_block(), source: "config.fish" },
+    ]
+    assert nodes.len() == 7u64
+}
+
+test "Stage, Job and Block carry pipe source, linking and background flags" {
+    let word: lang.Word = lang.Word { parts: [], start: 0u64, end: 0u64 }
+    let node: lang.Node = .Simple { assigns: [], words: [word] }
+    let pipes: Vec<lang.PipeFrom> = [.Stdout, .Stderr, .Both]
+    let stage: lang.Stage = lang.Stage { node: node, redirects: [], pipe: pipes[2] }
+    let links: Vec<lang.Link> = [.Always, .And, .Or]
+    let job: lang.Job = lang.Job { stages: [stage], link: links[1], negate: true, background: true }
+    let block: lang.Block = lang.Block { jobs: [job] }
+    assert block.jobs.len() == 1u64
+    assert block.jobs[0].negate && block.jobs[0].background
+}
+
+test "Parsed reports jobs, errors and incompleteness" {
+    let error: lang.ParseError = lang.ParseError { at: 3u64, message: "unclosed quote" }
+    let parsed: lang.Parsed = lang.Parsed {
+        block: empty_block(),
+        errors: [error],
+        incomplete: true,
+    }
+    assert parsed.errors.len() == 1u64
+    assert parsed.incomplete && parsed.errors[0].at == 3u64
+}
+
+test "TokenKind covers every highlighting class" {
+    let kinds: Vec<lang.TokenKind> = [
+        .Command, .Keyword, .Param, .Option, .Quote, .Escape, .Operator, .Redirect, .Comment, .Error,
+    ]
+    let token: lang.Token = lang.Token { kind: kinds[1], start: 0u64, end: 2u64 }
+    assert kinds.len() == 10u64
+    assert token.kind is .Keyword
+}
+
+test "parse of empty source yields an empty, complete block" {
+    let parsed: lang.Parsed = lang.parse("")
+    assert parsed.block.jobs.is_empty()
+    assert !parsed.incomplete
+}
+
+test "tokens never fails and returns no tokens for empty input" {
+    let empty: Vec<lang.Token> = lang.tokens("")
+    assert empty.is_empty()
+}

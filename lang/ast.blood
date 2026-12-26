@@ -1,0 +1,171 @@
+/// Fish grammar contract: the parse tree every later card builds against.
+///
+/// `parse` and `tokens` are Phase 0 stubs. The `lexer` card replaces the `tokens`
+/// body and the `parser` card replaces the `parse` body; both edit this file because
+/// the contract's function declarations live here. Signatures and types are frozen:
+/// change them here and in `plans/fish-parity.md` together.
+namespace lang
+
+/// One piece of a word. `quoted` marks a part that literal-expands no globs or
+/// variables (single quotes, or double quotes for `Text`). `depth` 2 is `$$name`.
+pub enum Part {
+    Text { text: str, quoted: bool },
+    Var { name: str, depth: u64, slices: Vec<Slice>, quoted: bool },
+    Cmd { body: Block, slices: Vec<Slice>, quoted: bool },
+    Brace { items: Vec<Word> },
+    Star,
+    StarStar,
+    Question,
+    Home { user: str },
+}
+
+/// A word as the parser saw it, with its half-open byte span in the source.
+pub struct Word {
+    pub parts: Vec<Part>,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// One `[from..to]` slice. `range` is true for `..`, false for a single index.
+pub struct Slice {
+    pub from: Option<Word>,
+    pub to: Option<Word>,
+    pub range: bool,
+}
+
+/// Fish redirection operator. `&>` lowers to two `Redirect`s by the parser.
+@derive(Copy, std.Eq)
+pub enum RedirOp {
+    Read,
+    Write,
+    Append,
+    NoClobber,
+    Dup,
+    Close,
+}
+
+/// A redirection attached to a stage. `fd` is the descriptor being redirected.
+pub struct Redirect {
+    pub fd: i32,
+    pub op: RedirOp,
+    pub target: Option<Word>,
+}
+
+/// A `NAME=value` prefix on a simple command.
+pub struct Assign {
+    pub name: str,
+    pub value: Word,
+}
+
+/// One `if`/`else if` arm.
+pub struct Arm {
+    pub cond: Block,
+    pub body: Block,
+}
+
+/// One `case` arm of a `switch`.
+pub struct Case {
+    pub patterns: Vec<Word>,
+    pub body: Block,
+}
+
+/// Every fish statement form.
+pub enum Node {
+    Simple { assigns: Vec<Assign>, words: Vec<Word> },
+    Begin { body: Block },
+    If { arms: Vec<Arm>, other: Block },
+    While { cond: Block, body: Block },
+    For { name: str, items: Vec<Word>, body: Block },
+    Switch { value: Word, cases: Vec<Case> },
+    Function { header: Vec<Word>, body: Block, source: str },
+}
+
+/// Which stream feeds the next pipeline stage (`2>|` is `Stderr`, `&|` is `Both`).
+@derive(Copy, std.Eq)
+pub enum PipeFrom {
+    Stdout,
+    Stderr,
+    Both,
+}
+
+/// One pipeline stage.
+pub struct Stage {
+    pub node: Node,
+    pub redirects: Vec<Redirect>,
+    pub pipe: PipeFrom,
+}
+
+/// How a job joins the next one: `;` is `Always`, `&&` is `And`, `||` is `Or`.
+@derive(Copy, std.Eq)
+pub enum Link {
+    Always,
+    And,
+    Or,
+}
+
+/// One job: a pipeline plus its link to the next job and `&`/`not` flags.
+pub struct Job {
+    pub stages: Vec<Stage>,
+    pub link: Link,
+    pub negate: bool,
+    pub background: bool,
+}
+
+/// A sequence of jobs; also the body of every block statement.
+pub struct Block {
+    pub jobs: Vec<Job>,
+}
+
+/// One parser error, at a byte offset in the source.
+pub struct ParseError {
+    pub at: u64,
+    pub message: str,
+}
+
+/// Everything a caller needs after parsing: the block, errors, and whether more
+/// input would complete it (unclosed quote, `(`, or block).
+pub struct Parsed {
+    pub block: Block,
+    pub errors: Vec<ParseError>,
+    pub incomplete: bool,
+}
+
+/// Parse fish source into a block. Phase 0 stub: reports the feature as
+/// unimplemented. The `parser` card replaces this body.
+pub fn parse(src: str) -> Parsed {
+    let error: ParseError = ParseError { at: src.len(), message: "brash: lang.parse is not supported" }
+    let errors: Vec<ParseError> = [error]
+    Parsed { block: Block { jobs: [] }, errors: errors, incomplete: false }
+}
+
+/// Every token class the highlighter and completer need.
+@derive(Copy, std.Eq)
+pub enum TokenKind {
+    Command,
+    Keyword,
+    Param,
+    Option,
+    Quote,
+    Escape,
+    Operator,
+    Redirect,
+    Comment,
+    Error,
+}
+
+/// One token span in the source.
+@derive(Copy, std.Eq)
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Tokenize fish source. Never fails; malformed input yields `.Error` tokens. Phase 0
+/// stub returns no tokens. The `lexer` card replaces this body.
+pub fn tokens(src: str) -> Vec<Token> {
+    if src.is_empty() {
+        return []
+    }
+    []
+}

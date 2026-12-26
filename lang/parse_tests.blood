@@ -1,0 +1,11 @@
+/// Temporary contract tests for the `lang.parse` Phase 0 stub. The `parser` card
+/// owns this file and replaces the stub assertion with parser behavior tests.
+namespace lang.parse_tests
+
+test "parse stub reports the feature as unimplemented instead of trapping" {
+    let parsed: lang.Parsed = lang.parse("echo hi")
+    assert parsed.block.jobs.is_empty()
+    assert !parsed.incomplete
+    assert parsed.errors.len() == 1u64
+    assert parsed.errors[0].message.contains("not supported")
+}

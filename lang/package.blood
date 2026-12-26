@@ -1,0 +1,8 @@
+/// `lang`: pure fish grammar. Tokens, AST, parsing and expansion with no system
+/// access. `parse` and `tokens` are the frozen contract that `shell` and `app`
+/// import.
+Package {
+    name: "lang"
+    src: "."
+    caps: []
+}

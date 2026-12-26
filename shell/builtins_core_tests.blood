@@ -1,0 +1,12 @@
+/// Temporary contract tests for the `shell.run_builtin` Phase 0 stub.
+/// The `builtins-core` card owns this file and replaces the stub assertion.
+namespace shell.builtins_core_tests
+
+test "run_builtin stub refuses with exit 2 until implemented" {
+    let sh: shell.Shell = shell.Shell.new()
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    let argv: Vec<str> = ["set", "PATH"]
+    let code: Option<i32> = shell.run_builtin(mut sh, argv, io)
+    assert code.is_some()
+    assert code.unwrap_or(-1i32) == 2i32
+}
