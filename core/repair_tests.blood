@@ -262,6 +262,157 @@ test "a LF inside an open quote stays a candidate and is not silently folded" {
     assert has(result.candidates, "echo 'a\nb'")
 }
 
+test "normalize_rows keeps indentation past the two-space gutter" {
+    assert core.normalize_rows(r#"echo 'a
+    b'"#, core.GUTTER) == ["echo 'a", "  b'"]
+    assert core.normalize_rows(r#"begin
+      echo ok
+  end"#, core.GUTTER) == ["begin", "    echo ok", "end"]
+    assert core.normalize_rows("  echo hi  \n    pwd", core.GUTTER) == ["echo hi", "  pwd"]
+    assert core.normalize_rows(r#"echo a \
+      b"#, core.GUTTER) == ["echo a \\", "    b"]
+}
+
+test "gutter zero is the baseline normalize" {
+    let raw = r#"echo 'a
+    b'"#
+    assert same(core.normalize_rows(raw, 0u64), core.normalize(raw))
+    assert core.normalize_rows(raw, 0u64) == ["echo 'a", "b'"]
+}
+
+test "fences, markers and prompt prefixes behave the same in the gutter mode" {
+    assert core.normalize_rows(r#"```bash
+  echo hi
+```"#, core.GUTTER) == ["echo hi"]
+    assert core.normalize_rows(r#"●
+  ❯ pwd"#, core.GUTTER) == ["pwd"]
+    assert core.normalize_rows("  $ echo hi\n", core.GUTTER) == ["echo hi"]
+}
+
+test "the four indentation-sensitive originals stay reachable with exact raw" {
+    let indent_copy = r#"echo 'a
+    b'"#
+    let indent = core.analyze(indent_copy, INDEX)
+    assert indent.raw == indent_copy
+    assert indent.review
+    assert has(indent.candidates, r#"echo 'a
+  b'"#)
+
+    let quoted_copy = r#"echo "build" \
+      "test""#
+    let quoted = core.analyze(quoted_copy, INDEX)
+    assert quoted.raw == quoted_copy
+    assert quoted.review
+    assert has(quoted.candidates, r#"echo "build" \
+    "test""#)
+
+    let chain_copy = r#"echo ok &&
+      echo done"#
+    let chain = core.analyze(chain_copy, INDEX)
+    assert chain.raw == chain_copy
+    assert chain.review
+    assert has(chain.candidates, r#"echo ok &&
+    echo done"#)
+
+    let block_copy = r#"begin
+      echo ok
+  end"#
+    let block = core.analyze(block_copy, INDEX)
+    assert block.raw == block_copy
+    assert block.review
+    assert has(block.candidates, r#"begin
+    echo ok
+end"#)
+}
+
+test "baseline candidates stay the prefix and gutter rows append deterministically" {
+    let copy = r#"echo 'a
+    b'"#
+    let result = core.analyze(copy, INDEX)
+    assert result.candidates.len() == 6u64
+    assert result.candidates == [
+        "echo 'a b'",
+        "echo 'ab'",
+        "echo 'a\nb'",
+        "echo 'a   b'",
+        "echo 'a  b'",
+        "echo 'a\n  b'",
+    ]
+    assert result.candidates[0] == result.text
+    assert same(core.analyze(copy, INDEX).candidates, result.candidates)
+}
+
+test "a two-space gutter copy adds no duplicate candidates" {
+    let result = core.analyze(r#"echo 'a
+  b'"#, INDEX)
+    assert result.candidates == ["echo 'a b'", "echo 'ab'", "echo 'a\nb'"]
+}
+
+test "gutter candidates keep baseline rows first and their own order" {
+    let result = core.analyze("  echo hi  \n    pwd", INDEX)
+    assert result.candidates == [
+        "echo hi\npwd",
+        "echo hi pwd",
+        "echo hipwd",
+        "echo hi\n  pwd",
+        "echo hi   pwd",
+        "echo hi  pwd",
+    ]
+}
+
+test "each indentation original exposes exactly its baseline and gutter candidates" {
+    assert core.analyze(r#"echo "build" \
+      "test""#, INDEX).candidates.len() == 6u64
+    assert core.analyze(r#"echo ok &&
+      echo done"#, INDEX).candidates.len() == 6u64
+    assert core.analyze(r#"begin
+      echo ok
+  end"#, INDEX).candidates.len() == 18u64
+}
+
+test "a five-space gutter fixture keeps 18 candidates with the baseline first" {
+    let result = core.analyze(FX_OC_80, INDEX)
+    assert result.candidates.len() == 18u64
+    assert result.candidates[0] == EXP_CMD
+    assert result.candidates[0] == result.text
+    assert result.candidates.len() <= core.CANDIDATE_CAP
+}
+
+test "gutter candidates stay bounded and deterministic on a wide indented paste" {
+    let rows: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < 86u64 {
+        let slot = i % 4u64
+        if slot == 0u64 {
+            rows.push("alpha$i")
+        } else if slot == 1u64 {
+            rows.push("beta$i/")
+        } else if slot == 2u64 {
+            rows.push("gamma$i")
+        } else {
+            rows.push("pwd")
+        }
+        i += 1u64
+    }
+    let raw: str = ""
+    let at: u64 = 0u64
+    while at < rows.len() {
+        if at > 0u64 {
+            raw.push("\n")
+        }
+        raw.push("    ")
+        raw.push(rows[at].clone())
+        at += 1u64
+    }
+    let first = core.analyze(raw, INDEX)
+    let second = core.analyze(raw, INDEX)
+    assert first.review
+    assert first.candidates.len() == 228u64
+    assert first.candidates.len() <= core.CANDIDATE_CAP
+    assert first.candidates[0] == first.text
+    assert same(first.candidates, second.candidates)
+}
+
 test "all six collision pairs keep both originals reachable and require review" {
     assert collision_ok(
         r#"printf '%s\n' install build clean lint coverage format serve deploy bundle

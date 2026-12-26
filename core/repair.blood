@@ -77,6 +77,11 @@ priv const PREFIX_MARKERS: [str; 5] = ["⏺", "❯", "›", "●", "$"]
 /// Candidate enumeration stops here, matching the Python contract.
 pub const CANDIDATE_CAP: u64 = 256
 
+/// A terminal copy pads continuation rows with a two-space gutter. A second
+/// candidate row set strips at most `GUTTER` leading spaces, so the author's
+/// indentation beyond the gutter stays reachable.
+pub const GUTTER: u64 = 2
+
 /// The canonical text of one separator.
 pub fn separator_text(sep: Separator) -> str {
     if sep is .Space {
@@ -109,13 +114,26 @@ pub fn truncated(raw: str) -> bool {
 /// Normalize a kitty-style copy: unify CR/CRLF, strip row padding and gutter
 /// indentation, drop fence-only and blank rows, strip a one-time prompt prefix, and
 /// drop standalone marker rows only when they form the leading prefix.
+///
+/// This is the fully trimmed baseline (`normalize_rows(raw, 0)`).
 pub fn normalize(raw: str) -> Vec<str> {
+    normalize_rows(raw, 0u64)
+}
+
+/// Normalize with a capped leading-space gutter, mirroring the prototype.
+///
+/// With `gutter` 0 every row is fully trimmed, exactly like `normalize`. With a
+/// positive `gutter` only that many leading spaces may be lost, so the terminal's
+/// own padding goes away while the author's extra indentation and the relative
+/// indentation between rows survive. Fence, blank, marker and prompt-prefix
+/// handling is identical in both modes.
+pub fn normalize_rows(raw: str, gutter: u64) -> Vec<str> {
     let crlf = std.text.replace(raw, "\r\n", "\n")
     let unified = std.text.replace(crlf, "\r", "\n")
     let parts = std.text.split(unified, "\n")
     let lines: Vec<str> = Vec.with_capacity(parts.len())
     for part in parts {
-        let line = part.trim()
+        let (indent, line) = gutter_row(part, gutter)
         if line.len() == 0u64 {
             continue
         }
@@ -123,16 +141,16 @@ pub fn normalize(raw: str) -> Vec<str> {
             continue
         }
         if is_standalone(line) {
-            lines.push(line)
+            lines.push(std.text.concat(indent, line))
             continue
         }
         let stripped = strip_prefix_marker(line)
         if stripped.len() > 0u64 {
-            lines.push(stripped)
+            lines.push(std.text.concat(indent, stripped))
         }
     }
     let start: u64 = 0u64
-    while start < lines.len() && is_standalone(lines[start]) {
+    while start < lines.len() && is_standalone(lines[start].trim()) {
         start += 1u64
     }
     if start > 0u64 && start < lines.len() {
@@ -145,6 +163,22 @@ pub fn normalize(raw: str) -> Vec<str> {
         return kept
     }
     lines
+}
+
+/// The surviving leading indent and the trimmed body of one raw row.
+///
+/// With `gutter` 0 the body is fully trimmed and no indent survives. With a
+/// positive `gutter` only trailing whitespace and up to `gutter` leading spaces
+/// are removed, so indentation past the gutter stays in the body's prefix.
+priv fn gutter_row(part: str, gutter: u64) -> (str, str) {
+    if gutter == 0u64 {
+        return ("", part.trim())
+    }
+    let line = part.trim_end()
+    let lead = leading_spaces(line)
+    let keep = if lead > gutter { lead - gutter } else { 0u64 }
+    let indent = repeat_space(keep)
+    (indent, line[lead..].clone())
 }
 
 /// True when `word` can start a command, judged only by builtins/keywords, `./x`
@@ -307,7 +341,7 @@ pub fn analyze(raw: str, index: [str]) -> Analysis {
         }
     }
     let rows = normalize(raw)
-    let candidates = candidate_texts(rows, index)
+    let candidates = gutter_candidates(rows, normalize_rows(raw, GUTTER), index)
     Analysis {
         raw: raw.clone(),
         text: text,
@@ -320,6 +354,26 @@ pub fn analyze(raw: str, index: [str]) -> Analysis {
 @inline
 priv fn is_fence(line: str) -> bool {
     line.starts_with("```") || line.starts_with("~~~")
+}
+
+/// Count of leading ASCII spaces, mirroring `str.lstrip(" ")` width without tabs.
+priv fn leading_spaces(line: str) -> u64 {
+    let count: u64 = 0u64
+    while count < line.len() && line.byte(count) == ' ' {
+        count += 1u64
+    }
+    count
+}
+
+/// `count` ASCII spaces, used to rebuild the surviving indent.
+priv fn repeat_space(count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(" ")
+        i += 1u64
+    }
+    out
 }
 
 @inline
@@ -492,12 +546,48 @@ priv fn end_backslashes(line: str) -> u64 {
     count
 }
 
-/// All reachable boundary variants: up to `CANDIDATE_CAP` strings, baseline first.
-/// Up to five boundaries every space/tight/newline combination is enumerated; wider
-/// rows use the baseline, then one-boundary alternatives in row order, then the
-/// three uniform joins if room. Duplicate texts are dropped in first-seen order.
-priv fn candidate_texts(rows: Vec<str>, index: [str]) -> Vec<str> {
-    if rows.len() == 0u64 {
+/// Join the fully trimmed candidates with the gutter-preserving ones.
+///
+/// The fully trimmed rows stay the baseline `text` and the first candidates. Rows
+/// whose authored indentation survives `GUTTER` add their own boundary variants
+/// afterwards, deduplicated and bounded by the room left in `CANDIDATE_CAP`, so a
+/// copy padded by the terminal gutter can still reach the original source. Baseline
+/// candidates always come first, so every choice already offered stays reachable.
+priv fn gutter_candidates(rows: Vec<str>, gutter_rows: Vec<str>, index: [str]) -> Vec<str> {
+    let out: Vec<str> = candidate_texts(rows, index, CANDIDATE_CAP)
+    if gutter_rows.len() == 0u64 || rows_equal(gutter_rows, rows) || out.len() >= CANDIDATE_CAP {
+        return out
+    }
+    let seen: Vec<str> = Vec.with_capacity(CANDIDATE_CAP)
+    let at: u64 = 0u64
+    while at < out.len() {
+        seen.push(out[at].clone())
+        at += 1u64
+    }
+    let room: u64 = CANDIDATE_CAP - out.len()
+    for text in candidate_texts(gutter_rows, index, room) {
+        let duplicate: bool = false
+        for prior in seen {
+            if text == prior {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            seen.push(text.clone())
+            out.push(text.clone())
+        }
+    }
+    out
+}
+
+/// All reachable boundary variants within `limit`: baseline first, deterministic.
+///
+/// Up to five boundaries every space/tight/newline combination is enumerated when
+/// the whole product fits `limit`; wider rows use the baseline, then one-boundary
+/// alternatives in row order, then the three uniform joins if room. Duplicate texts
+/// are dropped in first-seen order, so the result never grows past `limit`.
+priv fn candidate_texts(rows: Vec<str>, index: [str], limit: u64) -> Vec<str> {
+    if rows.len() == 0u64 || limit == 0u64 {
         return Vec.new()
     }
     if rows.len() == 1u64 {
@@ -507,7 +597,7 @@ priv fn candidate_texts(rows: Vec<str>, index: [str]) -> Vec<str> {
     }
     let base = boundary_seps(rows, index)
     let n: u64 = rows.len() - 1u64
-    let combos = if n <= 5u64 { ordered_full(base, n) } else { wide_combos(base, n) }
+    let combos = if pow3_within(n, limit) { ordered_full(base, n) } else { wide_combos(base, n, limit) }
     let out: Vec<str> = Vec.with_capacity(combos.len())
     let seen: Vec<str> = Vec.with_capacity(combos.len())
     for combo in combos {
@@ -562,13 +652,13 @@ priv fn all_combos(n: u64) -> Vec<Vec<Separator>> {
 }
 
 /// The wide-input path: baseline, then single-boundary alternatives, then uniform
-/// joins while the cap has room, so no list grows past `CANDIDATE_CAP`.
-priv fn wide_combos(base: Vec<Separator>, n: u64) -> Vec<Vec<Separator>> {
-    let out: Vec<Vec<Separator>> = Vec.with_capacity(CANDIDATE_CAP)
+/// joins while `limit` has room, so no list grows past it.
+priv fn wide_combos(base: Vec<Separator>, n: u64, limit: u64) -> Vec<Vec<Separator>> {
+    let out: Vec<Vec<Separator>> = Vec.with_capacity(limit)
     out.push(base.clone())
     let at: u64 = 0u64
     while at < n {
-        if out.len() + 3u64 > CANDIDATE_CAP {
+        if out.len() + 3u64 > limit {
             break
         }
         let digit: u64 = 0u64
@@ -582,7 +672,7 @@ priv fn wide_combos(base: Vec<Separator>, n: u64) -> Vec<Vec<Separator>> {
     }
     let digit: u64 = 0u64
     while digit < 3u64 {
-        if out.len() < CANDIDATE_CAP {
+        if out.len() < limit {
             let combo: Vec<Separator> = Vec.with_capacity(n)
             let k: u64 = 0u64
             while k < n {
@@ -594,6 +684,21 @@ priv fn wide_combos(base: Vec<Separator>, n: u64) -> Vec<Vec<Separator>> {
         digit += 1u64
     }
     out
+}
+
+/// True when `gutter_rows` is the same row sequence as the baseline rows.
+priv fn rows_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !(a[i] == b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn combo_eq(combo: Vec<Separator>, base: Vec<Separator>) -> bool {
@@ -641,4 +746,19 @@ priv fn pow3(n: u64) -> u64 {
         i += 1u64
     }
     value
+}
+
+/// True when `3 ** n <= limit`, without computing an overflowing product for wide
+/// pastes (the prototype compares Python big integers here).
+priv fn pow3_within(n: u64, limit: u64) -> bool {
+    let value: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if value > limit / 3u64 {
+            return false
+        }
+        value *= 3u64
+        i += 1u64
+    }
+    true
 }
