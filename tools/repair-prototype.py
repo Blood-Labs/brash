@@ -27,10 +27,12 @@ exits 1 whenever repair warns (truncation or a fish parse refusal).
 
 Review contract: `analyze(raw)` returns the exact `raw`, the suggested `text`
 and `warnings` from `repair()`, a `review` flag, and `candidates`: every
-reachable boundary variant (space, no space, newline) of the normalized rows.
-`review` is true for a warned paste or any multi-row paste, so an ambiguous
-boundary is an explicit choice instead of a silent join; a clean single-row
-identity needs no review.
+reachable boundary variant (space, no space, newline) of the normalized rows,
+then the same variants of a gutter-preserving row set (at most GUTTER leading
+spaces stripped) so authored indentation stays reachable, all within
+CANDIDATE_CAP. `review` is true for a warned paste or any multi-row paste, so
+an ambiguous boundary is an explicit choice instead of a silent join; a clean
+single-row identity needs no review.
 """
 import itertools
 import os
@@ -160,33 +162,59 @@ def decide(prev: str, nxt: str):
     return "join", " "
 
 
-def normalize(text: str):
+def normalize_rows(text: str, gutter: int = 0):
     """Strip fences, markers, row padding and gutter indents; drop blank rows.
 
     A standalone marker row is a prompt prefix only when it appears before any
     text. After text it may be data copied from the source row (for example
     `echo ●`), so it is kept and the boundary rules decide its place.
+
+    `gutter` caps how many leading spaces a row may lose. With 0 (the baseline
+    `normalize`) every row is fully stripped. With GUTTER only the terminal
+    padding is removed, so an author's extra indentation survives and relative
+    indentation between rows is preserved.
+
+    >>> normalize_rows("echo 'a", GUTTER)
+    ["echo 'a"]
+    >>> normalize_rows("    b'", GUTTER)
+    ["  b'"]
+    >>> normalize_rows("  end", GUTTER)
+    ['end']
+    >>> normalize_rows("  echo ok") == ["echo ok"]
+    True
     """
     lines = []
     for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        line = raw.strip()
+        if gutter:
+            line = raw.rstrip()
+            keep = len(line) - len(line.lstrip(" ")) - gutter
+            indent = " " * max(0, keep)
+            line = line.lstrip(" ")
+        else:
+            line = raw.strip()
+            indent = ""
         if not line or FENCE.match(line):
             continue
         if line in STANDALONE_MARKERS:
-            lines.append(line)
+            lines.append(indent + line)
             continue
         for marker in PREFIX_MARKERS:
             if line.startswith(marker + " "):
                 line = line[len(marker) + 1:].strip()
                 break
         if line:
-            lines.append(line)
+            lines.append(indent + line)
     start = 0
-    while start < len(lines) and lines[start] in STANDALONE_MARKERS:
+    while start < len(lines) and lines[start].strip() in STANDALONE_MARKERS:
         start += 1
     if start and start < len(lines):
         lines = lines[start:]
     return lines
+
+
+def normalize(text: str):
+    """Baseline rows: every row fully stripped (see `normalize_rows`)."""
+    return normalize_rows(text)
 
 
 def truncated(text) -> bool:
@@ -256,6 +284,10 @@ def fish_syntax_ok(text: str) -> bool:
 # token join, and the literal newline that keeps the rows as separate lines.
 SEPARATORS = (" ", "", "\n")
 CANDIDATE_CAP = 256
+# A terminal copy pads continuation rows with a two-space gutter. A second
+# candidate row set strips at most GUTTER leading spaces: the whole gutter
+# depends on the pane, but the author's indentation beyond it is real.
+GUTTER = 2
 
 
 def boundary_seps(rows):
@@ -267,39 +299,47 @@ def boundary_seps(rows):
     return tuple(seps)
 
 
-def candidate_texts(rows):
+def boundary_combos(rows, limit):
+    """Bounded boundary choices for one row set, baseline first.
+
+    Up to `limit` combinations this enumerates every space/no-space/newline
+    choice, baseline first. A wider paste stays within `limit`: the baseline,
+    then single-boundary alternatives in row order, then the three uniform
+    joins if room, so the returned list never grows past `limit`.
+    """
+    base = boundary_seps(rows)
+    n = len(rows) - 1
+    if 3 ** n <= limit:
+        return sorted(itertools.product(SEPARATORS, repeat=n),
+                      key=lambda combo: combo != base)
+    combos = [base]
+    for index in range(n):
+        if len(combos) + len(SEPARATORS) > limit:
+            break
+        for sep in SEPARATORS:
+            combo = list(base)
+            combo[index] = sep
+            combos.append(tuple(combo))
+    for sep in SEPARATORS:
+        if len(combos) < limit:
+            combos.append((sep,) * n)
+    return combos
+
+
+def candidate_texts(rows, limit=CANDIDATE_CAP):
     """All reachable boundary variants of the normalized rows, deterministically.
 
-    Up to CANDIDATE_CAP combinations this enumerates every space/no-space/newline
-    choice, baseline first. A wider paste stays within the cap: the baseline,
-    then single-boundary alternatives in row order, then the three uniform
-    joins if room, so no list grows past the cap; no candidate is parse-checked,
-    only the baseline suggestion.
+    `limit` bounds this row set's own contribution so a caller can reserve the
+    remaining room for another row set. No candidate is parse-checked, only the
+    baseline suggestion.
     """
-    if not rows:
+    if not rows or limit < 1:
         return []
     if len(rows) == 1:
         return [rows[0]]
-    base = boundary_seps(rows)
-    n = len(rows) - 1
-    if 3 ** n <= CANDIDATE_CAP:
-        combos = sorted(itertools.product(SEPARATORS, repeat=n),
-                        key=lambda combo: combo != base)
-    else:
-        combos = [base]
-        for index in range(n):
-            if len(combos) + len(SEPARATORS) > CANDIDATE_CAP:
-                break
-            for sep in SEPARATORS:
-                combo = list(base)
-                combo[index] = sep
-                combos.append(tuple(combo))
-        for sep in SEPARATORS:
-            if len(combos) < CANDIDATE_CAP:
-                combos.append((sep,) * n)
     out = []
     seen = set()
-    for combo in combos:
+    for combo in boundary_combos(rows, limit):
         text = rows[0]
         for sep, row in zip(combo, rows[1:]):
             text = text + sep + row
@@ -309,14 +349,46 @@ def candidate_texts(rows):
     return out
 
 
+def gutter_candidates(rows, gutter_rows):
+    r"""Join the fully trimmed candidates with the gutter-preserving ones.
+
+    The fully trimmed rows stay the baseline `text` and the first candidates.
+    Rows whose authored indentation survives `GUTTER` add their own boundary
+    variants afterwards, deduplicated and bounded by the room left in
+    CANDIDATE_CAP, so a copy padded by the terminal gutter can still reach the
+    original source. Baseline candidates always come first, so every choice
+    already offered stays reachable.
+
+    >>> "echo  b" in gutter_candidates(["echo", "b"], ["echo", "  b"])
+    True
+    >>> "echo  b" in candidate_texts(["echo", "b"])
+    False
+    >>> rows = [f"row{i}" for i in range(60)]
+    >>> len(gutter_candidates(rows, ["  " + row for row in rows])) <= CANDIDATE_CAP
+    True
+    """
+    out = candidate_texts(rows)
+    if not gutter_rows or gutter_rows == rows or len(out) >= CANDIDATE_CAP:
+        return out
+    seen = set(out)
+    room = CANDIDATE_CAP - len(out)
+    for text in candidate_texts(gutter_rows, room):
+        if text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
 def analyze(raw: str):
     """Review contract: exact raw, suggested text, warnings, review, candidates.
 
     `text` and `warnings` stay the `repair()` baseline. A warned paste (truncated
     or parse-refused) offers only the raw frame, never a misleading repair. A
     multi-row paste needs review because its boundaries could change meaning; a
-    clean single-row identity does not. Candidates are the rows' normalized
-    forms, and their indentation is not recoverable, so no candidate re-adds it.
+    clean single-row identity does not. Candidates are the fully trimmed rows'
+    boundary variants first, then the gutter-preserving variants, so authored
+    indentation past the terminal gutter stays reachable within the cap.
     """
     text, warnings = repair(raw)
     if warnings:
@@ -325,7 +397,8 @@ def analyze(raw: str):
     rows = normalize(raw)
     return {"raw": raw, "text": text, "warnings": [],
             "review": len(rows) > 1,
-            "candidates": candidate_texts(rows)}
+            "candidates": gutter_candidates(rows,
+                                            normalize_rows(raw, GUTTER))}
 
 
 def expectation(path: str):
