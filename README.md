@@ -11,7 +11,7 @@ Milestone M0, local and evidence-first. What exists and is verified:
 - a minimal probe, `./brash`, that accepts only `-c exit` (silent success) and `--version`, and rejects every other argument shape without executing it;
 - 194 files from the pinned Blood commit `edaac4917b4f33f7f2b53953348788b79a9b4ba4`, re-verifiable byte for byte;
 - a PTY benchmark that measures fish startup and interactive repaint latency in integer nanoseconds as JSON;
-- 1,006 passing Blood tests, including the vendored package suites.
+- 1,007 passing Blood tests, including the vendored package suites.
 
 `capture: unavailable (no rendering surface; the shell is a probe until M1 adds an interactive editor)`.
 
@@ -38,7 +38,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 scripts/vendor-blood-pkgs --check      # verify vendored bytes, never installs
 blood check                           # type/effect check
-blood test                            # 1,006 tests
+blood test                            # 1,007 tests
 blood build brash.main -o ./brash     # probe binary
 ./brash -c exit                       # silent success, exit 0
 ./brash --version                     # one line: brash, version m0
