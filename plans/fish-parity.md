@@ -72,6 +72,18 @@ vendor/completions/          pinned copy of Kevin-Mok/blood-completions
 - **Startup file.** `~/.config/brash/config.brash` if it exists; otherwise fish's `conf.d/*.fish`, then `config.fish`.
 - **Universal variables.** Read `~/.config/fish/fish_variables` as a base; write changes to `~/.local/share/brash/universal`.
 
+### Paste auto-fix
+
+Bracketed paste is repaired before a command can run, and paste never executes
+anything. `core.analyze` supplies the suggested text, warnings and boundary
+candidates; the `paste` card adds the parse gate in `app.paste`. A clean paste
+whose suggestion parses applies without asking, so a wrapped Claude Code or
+OpenCode copy becomes one correct buffer. A warning (truncated copy, dropped
+text) or a suggestion the parser rejects keeps the raw bytes and asks. The raw
+bytes stay in the undo entry, so one undo restores the exact paste. The command
+index is in memory; repair spawns no process and stats no path. This is the
+committed heuristic, not a model: nothing leaves the machine.
+
 ### Contracts
 
 Card `contracts` commits these before any other code card starts. The Blood syntax is **unverified until that card compiles**. If a signature must change, change it there and here.
@@ -185,7 +197,64 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
 - [ ] **`highlight`** Files: `app/highlight.blood` and its tests. Colors from `fish_color_*`; unknown commands use the error color; valid paths are underlined. Check: `--case highlight`. Commit `feat(app): add syntax highlighting`.
 - [ ] **`abbr`** Files: `shell/abbr.blood` and its tests. `abbr` with `-a`, `--add`, `--erase`, `--show`, `--query`, `--position`, `--set-cursor`, `--regex`, `--function`; expands on Space, `;` and Enter in command position; index in `RadixMap`. Check: `--case abbr`. Commit `feat(shell): add abbreviations`.
 - [ ] **`prompt`** Files: `app/prompt.blood` and its tests. Runs a user `fish_prompt` when defined; otherwise draws the built-in one matching the current screen: vi mode, user, host, short path, git branch, nonzero status. The branch comes from `.git/HEAD`, with no process started. Check: `--case prompt`. Commit `feat(app): add prompt`.
-- [ ] **`paste`** Files: `app/paste.blood` and its tests. Bracketed paste calls `core.analyze`, then `lang.parse`. When `review` is true, Enter first asks for a choice. One undo restores the raw paste. Nothing runs on paste. Check: `blood test -k app.paste` over all eight paste fixtures. Commit `feat(app): repair pasted commands`.
+- [ ] **`paste`** Files: `app/paste.blood`, `app/paste_tests.blood`; add `app.editor.Editor.replace_range` in `app/editor.blood`, `shell.builtin_names` in `shell/state.blood`, and the paste events in `app/repl.blood`. Bracketed paste only. The eight `fixtures/paste/*.txt` files are read, never edited.
+
+  ```blood
+  namespace app.paste
+  @derive(Copy, std.Eq)
+  pub enum Kind { Keep, Apply, Ask }
+  pub struct Decision {
+      pub kind: Kind,
+      pub raw: str,
+      pub text: str,
+      pub warnings: Vec<str>,
+      pub candidates: Vec<str>,
+  }
+  pub fn decide(raw: str, index: [str]) -> Decision            // pure
+  pub fn index_from(sh: shell.Shell, path: str) -> Vec<str> needs { std.sys.Fs }
+  pub fn command_index(sh: shell.Shell) -> Vec<str> needs { std.sys.Fs, std.sys.Env }
+  pub fn choices(d: Decision) -> Vec<str>                      // [d.text, d.raw]
+  pub fn pick(d: Decision, i: u64) -> Option<str>              // 0 d.text, 1 d.raw
+  ```
+
+  `decide` is pure: `core.analyze(raw, index)`, then `lang.parse`. `Keep` when
+  `text == raw`; `Apply` when `warnings` is empty, `text != raw`, and the parse
+  has no errors and is not incomplete; `Ask` otherwise. `Analysis.review` means
+  boundary candidates exist, not "prompt": a clean multi-row repair applies
+  without asking. `choices` and `pick` only serve an `Ask`. This policy
+  intentionally differs from `core.analyze`'s "requires review" comment:
+  `review` still marks candidate boundaries for the choice UI, but the parser
+  gate decides auto-apply, and no paste path ever executes a command.
+
+  `index_from` returns `shell.builtin_names()`, every `sh.functions` key, every
+  `sh.abbrs` name, and the file names listed from each `path` directory (a
+  failed listing is skipped). `command_index` splits `PATH` on `:` and calls
+  `index_from`. `shell.builtin_names()` returns every name `shell.run_builtin`
+  accepts.
+
+  `Editor.replace_range(from, to, text) -> bool` records one
+  `Edit { at: from, removed: old, inserted: text }`, puts the cursor at
+  `from + text.len()`, closes the undo group, and returns false for an invalid
+  range.
+
+  Steps: repl detects the bracketed-paste frame and calls `decide`; insert the
+  raw bytes; on `Apply` call `replace_range` over the inserted range; on `Ask`
+  keep the raw bytes and set a pending decision. No paste path executes a
+  command. Enter with a pending choice opens `1 repair  2 keep` and does not
+  execute; `1` and `2` pick, any other key cancels to raw. The raw insert is
+  undo step A and the repair is undo step B, so one undo restores the raw paste
+  and a second removes it.
+
+  Tests: read all eight fixtures; `fx-cc-truncated` is `Ask` with exact raw bytes;
+  the other seven are `Apply` (`fx-ls` → `ls x.md`, `fx-two-cmds` → two newline
+  rows, `fx-cx-hard-80` and `fx-oc-80` → one joined command, `fx-cc-live`,
+  `fx-cx-live` and `fx-oc-live` → three newline rows). Add `Keep` for `echo hi`,
+  `Ask` when `lang.parse` rejects the suggestion, and `index_from` over one temp
+  directory plus a function name and abbreviation.
+
+  RED: `blood test -k app.paste` refuses with no matching tests before the files
+  exist. Check: `blood test -k app.paste`, `blood check`, full `blood test`.
+  Commit `feat(app): repair pasted commands`.
 - [ ] **`pager`** Files: `app/pager.blood`, `app/complete.blood` and tests. Tab completes files, directories, commands, variables, functions, abbreviations; common prefix first, then a list with descriptions and a filter. Ctrl-R stays on Kevin's `forward-word`; history search opens with `/` in normal mode. Check: `--case tab`. Commit `feat(app): add completion pager`.
 - [ ] **`listing`** Files: `app/listing.blood` and its tests. Implements the interactive contract in `fixtures/listing.json`: list the directory after a successful `cd`. **Ask Kevin first:** that file is his uncommitted work and must be committed before this card. Check: `--case listing`. Commit `feat(app): list directory after cd`.
 
@@ -261,7 +330,7 @@ Aliases: `python` uses `python3`, `apt-get` uses `apt`, `pip3` uses `pip`. For `
 
 If `listing` or `comp-repo` is waiting for Kevin, skip it and continue with cards that do not need it.
 
-**Shared wiring.** Any brash card may also edit `workspace.blood`, `package.blood`, `lang/ast.blood`, `shell/package.blood`, `shell/state.blood`, `shell/eval.blood`, `shell/job.c`, `shell/job.blood`, `app/main.blood` and `app/repl.blood`, only to connect its own feature. `lang/ast.blood` is listed because the `lexer` and `parser` cards replace the `tokens`/`parse` stub bodies there; `shell/package.blood` for deps, FFI symbols and C source wiring; `shell/job.c`/`job.blood` for the FD operations every execution path needs.
+**Shared wiring.** Any brash card may also edit `workspace.blood`, `package.blood`, `lang/ast.blood`, `shell/package.blood`, `shell/state.blood`, `shell/eval.blood`, `shell/job.c`, `shell/job.blood`, `app/main.blood`, `app/repl.blood` and `app/editor.blood`, only to connect its own feature. `lang/ast.blood` is listed because the `lexer` and `parser` cards replace the `tokens`/`parse` stub bodies there; `shell/package.blood` for deps, FFI symbols and C source wiring; `shell/job.c`/`job.blood` for the FD operations every execution path needs; `app/editor.blood` for buffer primitives a later card needs, such as the `paste` card's atomic `replace_range`.
 
 **Loop for each card**
 
