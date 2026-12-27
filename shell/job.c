@@ -257,3 +257,45 @@ int32_t brash_chdir(const uint8_t *path) {
     if (chdir((const char *)path) != 0) return -errno;
     return 0;
 }
+
+/* Write all of `len` bytes to `fd`. Returns 0 or -errno. */
+int32_t brash_fd_write(int32_t fd, const uint8_t *buf, uint64_t len) {
+    if (fd < 0 || (buf == NULL && len != 0)) return -EINVAL;
+    uint64_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, (size_t)(len - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return -EIO;
+        off += (uint64_t)n;
+    }
+    return 0;
+}
+
+/* Read up to `len` bytes; returns the byte count (0 at EOF) or -errno. */
+int32_t brash_fd_read(int32_t fd, uint8_t *buf, uint64_t len) {
+    if (fd < 0 || (buf == NULL && len != 0)) return -EINVAL;
+    while (1) {
+        ssize_t n = read(fd, buf, (size_t)len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        return (int32_t)n;
+    }
+}
+
+/* Rewind a captured memfd before a reader inherits it. Returns 0 or -errno. */
+int32_t brash_fd_seek(int32_t fd, int64_t offset) {
+    if (fd < 0) return -EINVAL;
+    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) return -errno;
+    return 0;
+}
+
+int32_t brash_fd_close(int32_t fd) {
+    if (fd < 0) return -EINVAL;
+    if (close(fd) != 0) return -errno;
+    return 0;
+}

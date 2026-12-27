@@ -1,11 +1,249 @@
-/// Temporary contract tests for the `shell.eval` Phase 0 stub. The `eval` card
-/// owns this file and replaces the stub assertion with evaluation tests.
+/// Behavior tests for `shell.eval`: jobs, pipelines, redirects, blocks, functions
+/// and the minimal builtins the flow/pipe conformance groups use. Every expected
+/// string was checked with `fish --no-config -c` first.
 namespace shell.eval_tests
 
-test "eval stub refuses with exit 2 until implemented" {
+priv fn memfd_text(fd: i32) -> str needs { shell.job.JobSys } {
+    let _ = shell.job.seek_fd(fd, 0i64)
+    let bytes: Vec<u8> = shell.job.read_fd(fd)
+    let _ = shell.job.close_fd(fd)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Run a script with captured stdout and stderr; returns `(status, out, err)`.
+priv fn run_script(script: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let out_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(out_fd) = out_made else { return (2i32, "", "") }
+    let err_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(err_fd) = err_made else { return (2i32, "", "") }
+    let parsed: lang.Parsed = lang.parse(script)
     let sh: shell.Shell = shell.Shell.new()
-    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
-    let block: lang.Block = lang.Block { jobs: [] }
-    let code: i32 = shell.eval(mut sh, block, io)
-    assert code == 2i32
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: out_fd, stderr: err_fd }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    let out: str = memfd_text(out_fd)
+    let err: str = memfd_text(err_fd)
+    (status, out, err)
+}
+
+test "echo runs an external command" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (status, out, _err) = run_script("echo hello")
+        assert status == 0i32
+        assert out == "hello\n"
+    }
+}
+
+test "true and false set status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (t, _o, _e) = run_script("true")
+        assert t == 0i32
+        let (f, _o2, _e2) = run_script("false")
+        assert f == 1i32
+    }
+}
+
+test "not inverts status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (a, _o, _e) = run_script("not true")
+        assert a == 1i32
+        let (b, _o2, _e2) = run_script("not false")
+        assert b == 0i32
+    }
+}
+
+test "and and or skip the next job" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, yes, _e1) = run_script("true; and echo yes")
+        assert yes == "yes\n"
+        let (_s2, no, _e2) = run_script("false; and echo no")
+        assert no == ""
+        let (_s3, or_yes, _e3) = run_script("false; or echo yes")
+        assert or_yes == "yes\n"
+        let (_s4, or_no, _e4) = run_script("true; or echo no")
+        assert or_no == ""
+    }
+}
+
+test "status variable follows each command" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("false; echo $$status")
+        assert out == "1\n"
+    }
+}
+
+test "pipestatus lists every stage status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("false | true; echo $$pipestatus")
+        assert out == "1 0\n"
+        let (_s2, out2, _e2) = run_script("true | false | true; echo $$pipestatus")
+        assert out2 == "0 1 0\n"
+    }
+}
+
+test "if selects the first true arm" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("if true; echo yes; end")
+        assert out == "yes\n"
+        let (_s2, out2, _e2) = run_script("if false; echo a; else; echo b; end")
+        assert out2 == "b\n"
+        let (_s3, out3, _e3) = run_script("if false; echo a; else if true; echo b; end")
+        assert out3 == "b\n"
+    }
+}
+
+test "for loops over words and command output" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("for i in 1 2 3; echo $$i; end")
+        assert out == "1\n2\n3\n"
+        let (_s2, out2, _e2) = run_script("for i in (echo 4 5); echo item $$i; end")
+        assert out2 == "item 4 5\n"
+    }
+}
+
+test "while runs until the condition fails" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("set -l n 0; while test $$n -lt 3; echo $$n; set n (math $$n + 1); end")
+        assert out == "0\n1\n2\n"
+    }
+}
+
+test "switch matches literal and wildcard cases" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("switch apple; case apple; echo fruit; case bear; echo animal; end")
+        assert out == "fruit\n"
+        let (_s2, out2, _e2) = run_script("switch z; case a b; echo ab; case '*'; echo other; end")
+        assert out2 == "other\n"
+    }
+}
+
+test "functions see argv and return status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("function add; math $$argv[1] + $$argv[2]; end; add 2 5")
+        assert out == "7\n"
+        let (_s2, out2, _e2) = run_script("function early; return 3; end; early; echo $$status")
+        assert out2 == "3\n"
+    }
+}
+
+test "begin runs its body" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("begin; echo block; end")
+        assert out == "block\n"
+    }
+}
+
+test "command substitution splits lines and joins text" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("echo (echo nested)")
+        assert out == "nested\n"
+        let (_s2, out2, _e2) = run_script("echo pre(echo mid)post")
+        assert out2 == "premidpost\n"
+    }
+}
+
+test "variables expand as lists and cartesian products" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("set -l a 1 2; set -l b x y; echo $$a$$b")
+        assert out == "1x 2x 1y 2y\n"
+        let (_s2, out2, _e2) = run_script("set -l list a b c; for x in $$list; echo $$x; end")
+        assert out2 == "a\nb\nc\n"
+    }
+}
+
+test "count checks arguments or stdin lines" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("echo hi | count")
+        assert out == "1\n"
+        let (_s2, out2, _e2) = run_script("printf 'x\\ny\\n' | count")
+        assert out2 == "2\n"
+        let (_s3, out3, _e3) = run_script("count a b c")
+        assert out3 == "3\n"
+    }
+}
+
+test "string upper lower length trim and escape" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, up, _e1) = run_script("echo hello | string upper")
+        assert up == "HELLO\n"
+        let (_s2, low, _e2) = run_script("printf 'AB\\n' | string lower")
+        assert low == "ab\n"
+        let (_s3, len, _e3) = run_script("echo abc | string length")
+        assert len == "3\n"
+        let (_s4, trim, _e4) = run_script("echo '  hi  ' | string trim")
+        assert trim == "hi\n"
+        let (_s5, esc, _e5) = run_script("echo 'a b' | string escape")
+        assert esc == "'a b'\n"
+    }
+}
+
+test "string split join sub replace match and collect" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, split, _e1) = run_script("echo 'a,b,c' | string split ','")
+        assert split == "a\nb\nc\n"
+        let (_s2, join, _e2) = run_script("printf 'a\\nb\\nc\\n' | string join ','")
+        assert join == "a,b,c\n"
+        let (_s3, sub, _e3) = run_script("echo abcdef | string sub -s 2 -l 2")
+        assert sub == "bc\n"
+        let (_s4, rep, _e4) = run_script("echo abc | string replace -a a A")
+        assert rep == "Abc\n"
+        let (_s5, mt, _e5) = run_script("echo hi | string match 'h*'")
+        assert mt == "hi\n"
+        let (_s6, rx, _e6) = run_script("echo hi | string match -r 'h(.)'")
+        assert rx == "hi\ni\n"
+        let (_s7, inv, _e7) = run_script("printf 'a\\n\\nb\\n' | string match -v ''")
+        assert inv == "a\nb\n"
+        let (_s8, col, _e8) = run_script("printf 'a\\nb\\n' | string collect")
+        assert col == "a\nb"
+    }
+}
+
+test "an unknown command reports 127" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (status, out, err) = run_script("brash_test_no_such_command")
+        assert status == 127i32
+        assert out == ""
+        assert !err.is_empty()
+    }
+}
+
+test "a glob with no match reports status 124 and runs nothing" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (status, out, err) = run_script("echo *.brash-nomatch")
+        assert status == 124i32
+        assert out == ""
+        assert !err.is_empty()
+    }
+}
+
+test "a redirect writes and reads a file" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-eval")?
+        let path: str = "${dir.path()}/out.txt"
+        let script: str = "echo hi > ${path}; cat ${path}"
+        let (_s, out, _e) = run_script(script)
+        assert out == "hi\n"
+        std.test.TempDir.close_quiet(move dir)
+    }
+}
+
+test "VAR=x cmd runs with the assignment in the environment" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("FOO=bar /bin/sh -c 'echo $$FOO'")
+        assert out == "bar\n"
+    }
+}
+
+test "globs list the matching directory entries" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-glob")?
+        let a: str = "${dir.path()}/a.txt"
+        let b: str = "${dir.path()}/b.txt"
+        let _ = try { std.sys.Fs.write(a, [])? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.write(b, [])? } catch { std.sys.IoError { .. } => () }
+        let script: str = "echo ${dir.path()}/*.txt"
+        let (_s, out, _e) = run_script(script)
+        assert out.contains("a.txt")
+        assert out.contains("b.txt")
+        std.test.TempDir.close_quiet(move dir)
+    }
 }

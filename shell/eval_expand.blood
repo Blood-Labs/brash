@@ -1,0 +1,374 @@
+/// Word expansion for `shell.eval`: the pure `Lookup`, command substitution
+/// preparation, directory prefetch, and glob-ready variable snapshots.
+namespace shell.eval
+
+// ---------------------------------------------------------------------------
+// Expansion
+
+priv struct Prep {
+    outs: Map<str, Vec<str>>,
+    next: u64,
+}
+
+priv struct ExpandData {
+    vars: Map<str, Vec<str>>,
+    dirs: Map<str, Vec<lang.expand.Entry>>,
+    home: Option<str>,
+}
+
+impl lang.expand.Lookup for ExpandData {
+    fn var(data: ExpandData, name: str) -> Vec<str> {
+        match data.vars.get_cloned(name) {
+            .Some(values) => values,
+            .None => [],
+        }
+    }
+    fn output(_data: ExpandData, _block: lang.Block) -> str {
+        ""
+    }
+    fn list(data: ExpandData, dir: str) -> Option<Vec<lang.expand.Entry>> {
+        match data.dirs.get_cloned(dir) {
+            .Some(entries) => .Some(entries),
+            .None => .None,
+        }
+    }
+    fn home(data: ExpandData, user: str) -> Option<str> {
+        if user.is_empty() { data.home } else { .None }
+    }
+}
+
+/// Expand words for one command, running command substitutions first.
+priv fn expand_words(mut sh: shell.Shell, words: Vec<lang.Word>, miss: lang.expand.GlobMiss, io: shell.Io) -> Option<Vec<str>> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for i in 0..words.len() {
+        let prep: Prep = Prep { outs: Map.new(), next: 0u64 }
+        let prepared: lang.Word = prepare_word(mut sh, mut prep, words[i].clone(), io)
+        let data: ExpandData = build_lookup(sh, prep.outs, prepared.clone())
+        let vals: Vec<str> = try {
+            lang.expand.word(data, prepared, miss)?
+        } catch {
+            lang.expand.ExpandError { message } => {
+                write_stream(io.stderr, "${message}\n")
+                sh.status = 124i32
+                return .None
+            }
+        }
+        out.append_move(vals)
+    }
+    .Some(out)
+}
+
+priv fn prepare_word(mut sh: shell.Shell, mut prep: Prep, w: lang.Word, io: shell.Io) -> lang.Word needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let parts: Vec<lang.Part> = []
+    for i in 0..w.parts.len() {
+        parts.push(prepare_part(mut sh, mut prep, w.parts[i].clone(), io))
+    }
+    lang.Word { parts, start: w.start, end: w.end }
+}
+
+priv fn prepare_part(mut sh: shell.Shell, mut prep: Prep, move part: lang.Part, io: shell.Io) -> lang.Part needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    match part {
+        .Cmd { body, slices, quoted } => {
+            let key: str = "brash.cmd.${prep.next}"
+            prep.next += 1u64
+            let raw: str = capture(mut sh, body, io)
+            let values: Vec<str> = command_values(raw, quoted)
+            prep.outs.insert(key.clone(), values)
+            let prepared_slices: Vec<lang.Slice> = []
+            for i in 0..slices.len() {
+                prepared_slices.push(prepare_slice(mut sh, mut prep, slices[i].clone(), io))
+            }
+            .Var { name: key, depth: 1u64, slices: prepared_slices, quoted }
+        }
+        .Var { name, depth, slices, quoted } => {
+            let prepared_slices: Vec<lang.Slice> = []
+            for i in 0..slices.len() {
+                prepared_slices.push(prepare_slice(mut sh, mut prep, slices[i].clone(), io))
+            }
+            .Var { name, depth, slices: prepared_slices, quoted }
+        }
+        .Brace { items } => {
+            let prepared: Vec<lang.Word> = []
+            for i in 0..items.len() {
+                prepared.push(prepare_word(mut sh, mut prep, items[i].clone(), io))
+            }
+            .Brace { items: prepared }
+        }
+        other => other,
+    }
+}
+
+priv fn prepare_slice(mut sh: shell.Shell, mut prep: Prep, s: lang.Slice, io: shell.Io) -> lang.Slice needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let from: Option<lang.Word> = match s.from {
+        .Some(w) => .Some(prepare_word(mut sh, mut prep, w, io)),
+        .None => .None,
+    }
+    let to: Option<lang.Word> = match s.to {
+        .Some(w) => .Some(prepare_word(mut sh, mut prep, w, io)),
+        .None => .None,
+    }
+    lang.Slice { from, to, range: s.range }
+}
+
+priv fn command_values(raw: str, quoted: bool) -> Vec<str> {
+    let lines: Vec<str> = raw.split("\n")
+    if quoted {
+        let keep: u64 = lines.len()
+        while keep > 0u64 && lines[keep - 1u64].is_empty() {
+            keep -= 1u64
+        }
+        let kept: Vec<str> = lines.slice(0u64, keep)
+        return [std.text.join(kept, "\n")]
+    }
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() {
+        return lines.slice(0u64, lines.len() - 1u64)
+    }
+    lines
+}
+
+/// Run a block with its stdout captured in a memfd.
+priv fn capture(mut sh: shell.Shell, body: lang.Block, outer: shell.Io) -> str needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(fd) = made else { return "" }
+    let capture_io: shell.Io = shell.Io { stdin: outer.stdin, stdout: fd, stderr: outer.stderr }
+    let _ = run_block(mut sh, body, capture_io)
+    let _ = shell.job.seek_fd(fd, 0i64)
+    let bytes: Vec<u8> = shell.job.read_fd(fd)
+    let _ = shell.job.close_fd(fd)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn build_lookup(sh: shell.Shell, outs: Map<str, Vec<str>>, w: lang.Word) -> ExpandData needs { std.sys.Fs, std.sys.Env } {
+    let vars: Map<str, Vec<str>> = Map.new()
+    for pair in std.sys.Env.vars() {
+        vars.insert(pair.0.clone(), [pair.1.clone()])
+    }
+    absorb_into(mut vars, sh.vars)
+    for i in 0..sh.scopes.len() {
+        absorb_into(mut vars, sh.scopes[i])
+    }
+    vars.insert("status", ["${sh.status}"])
+    let pipestatus: Vec<str> = []
+    for i in 0..sh.pipestatus.len() {
+        pipestatus.push("${sh.pipestatus[i]}")
+    }
+    vars.insert("pipestatus", pipestatus)
+    vars.insert("argv", sh.argv.clone())
+    for key in outs.keys_view() {
+        match outs.get_cloned(key) {
+            .Some(values) => vars.insert(key.clone(), values),
+            .None => (),
+        }
+    }
+    let home: Option<str> = std.sys.Env.var("HOME")
+    let dirs: Map<str, Vec<lang.expand.Entry>> = Map.new()
+    prefetch_dirs(mut dirs, w, vars, home)
+    ExpandData { vars, dirs, home }
+}
+
+priv fn absorb_into(mut into: Map<str, Vec<str>>, from: Map<str, Vec<str>>) {
+    for key in from.keys_view() {
+        match from.get_cloned(key) {
+            .Some(values) => into.insert(key.clone(), values),
+            .None => (),
+        }
+    }
+}
+
+priv fn prefetch_dirs(mut dirs: Map<str, Vec<lang.expand.Entry>>, w: lang.Word, vars: Map<str, Vec<str>>, home: Option<str>) needs { std.sys.Fs } {
+    if !has_wild(w) {
+        return
+    }
+    let prefix: str = literal_prefix(w, vars, home)
+    let base: str = path_base(prefix)
+    let depth: u64 = if has_starstar(w) { 8u64 } else { depth_of(w, prefix) }
+    prefetch_chain(mut dirs, base, depth)
+}
+
+priv fn has_wild(w: lang.Word) -> bool {
+    for i in 0..w.parts.len() {
+        match w.parts[i] {
+            .Star => return true,
+            .StarStar => return true,
+            .Question => return true,
+            .Brace { items } => for k in 0..items.len() {
+                if has_wild(items[k].clone()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn has_starstar(w: lang.Word) -> bool {
+    for i in 0..w.parts.len() {
+        match w.parts[i] {
+            .StarStar => return true,
+            .Brace { items } => for k in 0..items.len() {
+                if has_starstar(items[k].clone()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn literal_prefix(w: lang.Word, vars: Map<str, Vec<str>>, home: Option<str>) -> str {
+    let prefix: str = ""
+    for i in 0..w.parts.len() {
+        match w.parts[i].clone() {
+            .Text { text, .. } => prefix.push(text),
+            .Star | .StarStar | .Question => return prefix,
+            .Var { name, quoted, .. } => match vars.get_cloned(name.clone()) {
+                .Some(values) => if !values.is_empty() {
+                    if quoted && values.len() > 1u64 {
+                        prefix.push(std.text.join(values.clone(), " "))
+                    } else {
+                        prefix.push(values[0].clone())
+                    }
+                },
+                .None => (),
+            },
+            .Home { user } => if user.is_empty() {
+                match home {
+                    .Some(h) => prefix.push(h),
+                    .None => prefix.push("~"),
+                }
+            } else {
+                prefix.push("~${user}")
+            },
+            .Cmd { .. } => (),
+            .Brace { items } => if !items.is_empty() {
+                prefix.push(lang.expand.word_text(items[0].clone()))
+            },
+        }
+    }
+    prefix
+}
+
+priv fn path_base(prefix: str) -> str {
+    let cut: u64 = match last_slash(prefix.clone()) {
+        .Some(at) => at,
+        .None => 0u64,
+    }
+    let raw: str = prefix[0u64..cut].clone()
+    norm_dir(raw)
+}
+
+priv fn last_slash(text: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == 47u8 {
+            at = .Some(i)
+        }
+    }
+    at
+}
+
+priv fn depth_of(w: lang.Word, prefix: str) -> u64 {
+    let text: str = lang.expand.word_text(w)
+    let total: u64 = count_byte(text, 47u8)
+    let base: u64 = count_byte(prefix, 47u8)
+    let depth: u64 = total - base + 1u64
+    if depth > 8u64 {
+        depth = 8u64
+    }
+    depth
+}
+
+priv fn count_byte(text: str, b: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == b {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn norm_dir(path: str) -> str {
+    if path == "." {
+        return ""
+    }
+    let out: str = path.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn prefetch_chain(mut dirs: Map<str, Vec<lang.expand.Entry>>, base: str, depth: u64) needs { std.sys.Fs } {
+    if base.is_empty() {
+        prefetch(mut dirs, "", depth)
+        return
+    }
+    let absolute: bool = base.starts_with("/")
+    let comps: Vec<str> = base.split("/")
+    let cur: str = if absolute { "/".clone() } else { "".clone() }
+    if absolute {
+        prefetch(mut dirs, cur.clone(), 0u64)
+    } else {
+        prefetch(mut dirs, cur.clone(), 0u64)
+    }
+    for i in 0..comps.len() {
+        let comp: str = comps[i].clone()
+        if comp.is_empty() {
+            continue
+        }
+        let next: str = if cur == "/" {
+            "/${comp}"
+        } else if cur.is_empty() {
+            comp.clone()
+        } else {
+            "${cur}/${comp}"
+        }
+        if next == base {
+            break
+        }
+        prefetch(mut dirs, next.clone(), 0u64)
+        cur = next
+    }
+    prefetch(mut dirs, base, depth)
+}
+
+priv fn prefetch(mut dirs: Map<str, Vec<lang.expand.Entry>>, dir: str, depth: u64) needs { std.sys.Fs } {
+    let key: str = norm_dir(dir.clone())
+    if dirs.contains(key) {
+        return
+    }
+    let entries: Vec<lang.expand.Entry> = fetch_entries(key)
+    let copy: Vec<lang.expand.Entry> = entries.clone()
+    dirs.insert(key.clone(), copy)
+    if depth == 0u64 {
+        return
+    }
+    for i in 0..entries.len() {
+        let e: lang.expand.Entry = entries[i].clone()
+        if !e.dir {
+            continue
+        }
+        let child: str = if key.is_empty() {
+            e.name.clone()
+        } else if key == "/" {
+            "/${e.name}"
+        } else {
+            "${key}/${e.name}"
+        }
+        prefetch(mut dirs, child, depth - 1u64)
+    }
+}
+
+priv fn fetch_entries(dir: str) -> Vec<lang.expand.Entry> needs { std.sys.Fs } {
+    let path: str = if dir.is_empty() { "." } else { dir }
+    let listed: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let out: Vec<lang.expand.Entry> = []
+    for e in listed {
+        out.push(lang.expand.Entry { name: e.name.clone(), dir: e.kind is .Dir })
+    }
+    out
+}
+

@@ -11,6 +11,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "brash_job_*",
+            "brash_fd_*",
             "brash_pipe",
             "brash_memfd",
             "brash_chdir",

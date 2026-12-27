@@ -1,25 +1,72 @@
-/// `brash` M0 entry: classify arguments, then either exit silently or print the
-/// version line. Anything unclassified exits nonzero without reading or running
-/// the argument text. There is no startup config, no `source`, and no shell.
+/// `brash` entry: `--version`, `-c <script>` and script files. Other M0
+/// argument shapes are still rejected without running anything.
 namespace app
 
 /// The single source of truth for `--version`. Keep fish's
 /// `<lowercase name>, version <version token>` shape exactly.
 priv const VERSION_LINE: str = "brash, version m0"
 
-priv enum Mode { SilentExit, Version, Reject }
+priv enum Mode {
+    SilentExit,
+    Version,
+    Reject,
+    Command { script: str },
+    File { path: str, argv: Vec<str> },
+}
 
-/// Pure argument dispatch. Exactly `-c exit` and `--version` are accepted; every
-/// other shape is rejected, including extra arguments and bare `-c`.
+/// Pure argument dispatch. `-c` takes exactly one script; a bare path is a
+/// script file with its remaining words as `$argv`.
 priv fn dispatch(args: Vec<str>) -> Mode {
-    if args.len() == 2 && args[0] == "-c" && args[1] == "exit" { return .SilentExit }
-    if args.len() == 1 && args[0] == "--version" { return .Version }
+    if args.len() == 2u64 && args[0] == "-c" {
+        if args[1] == "exit" { return .SilentExit }
+        return .Command { script: args[1].clone() }
+    }
+    if args.len() == 1u64 && args[0] == "--version" { return .Version }
+    if !args.is_empty() && !args[0].starts_with("-") {
+        let rest: Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
+        return .File { path: args[0].clone(), argv: rest }
+    }
     .Reject
 }
 
-priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+priv fn run_source(source: str, argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, shell.job.JobSys } {
+    let parsed: lang.Parsed = lang.parse(source)
+    if !parsed.errors.is_empty() || parsed.incomplete {
+        let message: str = if parsed.errors.is_empty() {
+            "brash: incomplete command"
+        } else {
+            parsed.errors[0].message.clone()
+        }
+        std.sys.Stdio.eprintln(message)
+        return 127u8
+    }
+    let sh: shell.Shell = shell.Shell.new()
+    sh.argv = argv.clone()
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    let code: i32 = if sh.flow is .Exit { sh.flow_status } else { status }
+    if code < 0i32 {
+        return 1u8
+    }
+    if code > 255i32 {
+        return 255u8
+    }
+    code.to_u8()
+}
+
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, shell.job.JobSys } {
     match dispatch(args) {
-        .SilentExit => 0,
+        .SilentExit => 0u8,
         .Version => {
             let ok: bool = try {
                 std.sys.Stdio.write_out("${VERSION_LINE}\n")?
@@ -27,14 +74,22 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            if ok { 0 } else { 1 }
+            if ok { 0u8 } else { 1u8 }
         },
-        .Reject => 1,
+        .Command { script } => run_source(script, []),
+        .File { path, argv } => match read_file(path) {
+            .Some(source) => run_source(source, argv),
+            .None => {
+                std.sys.Stdio.eprintln("brash: cannot read ${path}")
+                127u8
+            }
+        },
+        .Reject => 1u8,
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+    provide { std.sys.Host, shell.job.JobSys } {
         let args: Vec<str> = std.os.args()
         execute(args)
     }

@@ -43,6 +43,10 @@ pub extern service JobSys {
     priv fn pipe(mut out2: i32) -> i32 = "brash_pipe"
     priv fn memfd() -> i32 = "brash_memfd"
     priv fn chdir(@ptr path: [u8]) -> i32 = "brash_chdir"
+    priv fn fd_write(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "brash_fd_write"
+    priv fn fd_read(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "brash_fd_read"
+    priv fn fd_seek(fd: i32, offset: i64) -> i32 = "brash_fd_seek"
+    priv fn fd_close(fd: i32) -> i32 = "brash_fd_close"
 }
 
 /// Ignore QUIT/TSTP/TTIN/TTOU, remember INT, make this process a group leader,
@@ -152,4 +156,39 @@ pub fn chdir(path: str) -> i32 needs { JobSys } {
     buf.push_str(path)
     buf.push_byte(0u8)
     JobSys.chdir(buf.view_of())
+}
+
+/// Write every byte to an open descriptor. Returns 0 or `-errno`.
+pub fn write_fd(fd: i32, bytes: [u8]) -> i32 needs { JobSys } {
+    if bytes.len() == 0u64 {
+        return 0i32
+    }
+    JobSys.fd_write(fd, bytes, bytes.len())
+}
+
+/// Read a descriptor to EOF. A read error ends the result.
+pub fn read_fd(fd: i32) -> Vec<u8> needs { JobSys } {
+    let out: Vec<u8> = Vec.new()
+    if fd < 0i32 {
+        return out
+    }
+    let buf: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n: i32 = JobSys.fd_read(fd, buf, 4096u64)
+        if n <= 0i32 {
+            break
+        }
+        out.push_bytes(buf[0u64..n.to_u64()])
+    }
+    out
+}
+
+/// Rewind an open descriptor. Returns 0 or `-errno`.
+pub fn seek_fd(fd: i32, offset: i64) -> i32 needs { JobSys } {
+    JobSys.fd_seek(fd, offset)
+}
+
+/// Close an open descriptor. Returns 0 or `-errno`.
+pub fn close_fd(fd: i32) -> i32 needs { JobSys } {
+    JobSys.fd_close(fd)
 }

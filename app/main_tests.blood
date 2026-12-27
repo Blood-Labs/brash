@@ -1,4 +1,4 @@
-/// Dispatch tests for the M0 argument surface. Pure and tty-free: `dispatch` only
+/// Dispatch tests for the argument surface. Pure and tty-free: `dispatch` only
 /// classifies argument vectors, so no process, environment or terminal is involved.
 namespace app
 
@@ -16,14 +16,27 @@ test "--version line pins fish's '<name>, version <token>' format" {
     assert VERSION_LINE == "brash, version m0"
 }
 
-test "-c false is rejected" {
+test "-c false runs the script" {
     let args: Vec<str> = ["-c", "false"]
-    assert dispatch(args) is .Reject
+    assert dispatch(args) is .Command { .. }
 }
 
-test "-c with arbitrary input is rejected without executing it" {
+test "-c with arbitrary input runs it instead of rejecting" {
     let args: Vec<str> = ["-c", "echo pwned"]
-    assert dispatch(args) is .Reject
+    assert dispatch(args) is .Command { .. }
+}
+
+test "a bare path is a script file with arguments" {
+    let args: Vec<str> = ["script.brash", "one", "two"]
+    let mode: Mode = dispatch(args)
+    assert mode is .File { .. }
+    match mode {
+        .File { path, argv } => {
+            assert path == "script.brash"
+            assert argv.len() == 2u64
+        },
+        _ => assert false,
+    }
 }
 
 test "--bogus is rejected" {
@@ -41,7 +54,7 @@ test "-c without a value is rejected" {
     assert dispatch(args) is .Reject
 }
 
-test "extra arguments are rejected" {
+test "extra arguments after -c are still rejected" {
     let with_extra: Vec<str> = ["-c", "exit", "x"]
     assert dispatch(with_extra) is .Reject
     let version_extra: Vec<str> = ["--version", "x"]

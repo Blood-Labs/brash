@@ -1,9 +1,8 @@
 /// Shell state and the execution contract.
 ///
-/// `eval`, `run_builtin` and `Shell.get`/`Shell.set` are Phase 0 stubs. The `eval`
-/// card replaces `eval`; `builtins-core` replaces `run_builtin` and the variable
-/// accessors. Both edit this file through the plan's Shared wiring list. Signatures
-/// are frozen: change them here and in `plans/fish-parity.md` together.
+/// `eval` delegates to `shell.eval`; `run_builtin` to that module's builtin table.
+/// `builtins-core` later replaces the builtin table and the variable accessors.
+/// Signatures are frozen: change them here and in `plans/fish-parity.md` together.
 namespace shell
 
 /// The three descriptors a command runs with.
@@ -33,45 +32,107 @@ pub enum Scope {
     Universal,
 }
 
-/// Shell state. Grows as later cards land; `status` is `$status`, set after each job.
+/// Shell state: status, variables, functions, block flow and the argument list.
 pub struct Shell {
     pub status: i32,
+    pub pipestatus: Vec<i32>,
+    pub vars: Map<str, Vec<str>>,
+    pub exported: Set<str>,
+    pub functions: Map<str, lang.Block>,
+    pub argv: Vec<str>,
+    /// Innermost-last stack of function/block local scopes.
+    pub scopes: Vec<Map<str, Vec<str>>>,
+    pub flow: Flow,
+    pub flow_status: i32,
 }
 
 /// A fresh shell: status 0, no variables.
 pub fn Shell.new() -> Shell {
-    Shell { status: 0i32 }
+    Shell {
+        status: 0i32,
+        pipestatus: [],
+        vars: Map.new(),
+        exported: Set.new(),
+        functions: Map.new(),
+        argv: [],
+        scopes: [],
+        flow: .Normal,
+        flow_status: 0i32,
+    }
 }
 
-/// Run a parsed block. Phase 0 stub: returns exit 2 without running anything.
-pub fn eval(mut sh: Shell, block: lang.Block, io: Io) -> i32 {
-    let _ = sh
-    let _ = block
-    let _ = io
-    2i32
+/// Run a parsed block.
+pub fn eval(mut sh: Shell, block: lang.Block, io: Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    shell.eval.eval(mut sh, block, io)
 }
 
-/// Run a builtin by name, or `.None` when `argv[0]` is not a builtin. Phase 0 stub:
-/// every name is reported as an unsupported builtin and returns exit 2.
-pub fn run_builtin(mut sh: Shell, argv: Vec<str>, io: Io) -> Option<i32> {
-    let _ = sh
-    let _ = argv
-    let _ = io
-    .Some(2i32)
+/// Run a builtin by name, or `.None` when `argv[0]` is not a builtin.
+pub fn run_builtin(mut sh: Shell, argv: Vec<str>, io: Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    shell.eval.run_builtin(mut sh, argv, io)
 }
 
-/// Read a variable's values, or an empty list when unset. Phase 0 stub.
+/// Read a variable's values, or an empty list when unset.
 pub fn Shell.get(sh: Shell, name: str) -> Vec<str> {
-    let _ = sh
-    let _ = name
-    []
+    if name == "status" {
+        return ["${sh.status}"]
+    }
+    if name == "pipestatus" {
+        let out: Vec<str> = []
+        for i in 0..sh.pipestatus.len() {
+            out.push("${sh.pipestatus[i]}")
+        }
+        return out
+    }
+    if name == "argv" {
+        return sh.argv.clone()
+    }
+    let i: u64 = sh.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        match sh.scopes[i].get_cloned(name) {
+            .Some(values) => return values,
+            .None => (),
+        }
+    }
+    match sh.vars.get_cloned(name) {
+        .Some(values) => values,
+        .None => [],
+    }
 }
 
-/// Set a variable's values. Phase 0 stub: accepts the call and changes nothing.
+/// Set a variable's values. `None` updates an existing variable or creates a global.
 pub fn Shell.set(mut sh: Shell, name: str, values: Vec<str>, scope: Option<Scope>, export: Option<bool>) {
-    let _ = sh
-    let _ = name
-    let _ = values
-    let _ = scope
-    let _ = export
+    let local: bool = match scope {
+        .Some(.Local) => !sh.scopes.is_empty(),
+        .Some(.Function) => !sh.scopes.is_empty(),
+        .None => exists_in_scopes(sh, name) || (!sh.scopes.is_empty() && !sh.vars.contains(name)),
+        _ => false,
+    }
+    if local {
+        let at: u64 = sh.scopes.len() - 1u64
+        sh.scopes[at].insert(name.clone(), values.clone())
+    } else {
+        sh.vars.insert(name.clone(), values.clone())
+    }
+    let exported: bool = match export {
+        .Some(yes) => yes,
+        .None => sh.exported.contains(name),
+    }
+    if exported && !sh.exported.contains(name) {
+        sh.exported.insert(name.clone())
+    }
+    if export is .Some(false) && sh.exported.contains(name) {
+        let _ = sh.exported.remove(name)
+    }
+}
+
+priv fn exists_in_scopes(sh: Shell, name: str) -> bool {
+    let i: u64 = sh.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sh.scopes[i].contains(name) {
+            return true
+        }
+    }
+    false
 }

@@ -1,0 +1,550 @@
+/// Fish command evaluation: jobs, pipelines, redirects, blocks, functions and
+/// the minimal builtin set the flow/pipe conformance groups exercise.
+///
+/// System access goes through `shell.job` (spawn, pipes, fd I/O) and `std.sys.Fs`
+/// (directory listings and redirect files). `lang.expand` is called with a
+/// `Lookup` built entirely from already-read state, because trait methods are
+/// pure in Blood: command substitutions are run first and become synthetic
+/// variables, and directory listings are prefetched before a glob runs.
+namespace shell.eval
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+/// Run a parsed block and return its final status.
+pub fn eval(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    run_block(mut sh, block, io)
+}
+
+/// Run a builtin by name, or `.None` when the name is not one this module knows.
+pub fn run_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    match argv[0].clone() {
+        "set" => .Some(builtin_set(mut sh, argv, io)),
+        "math" => .Some(builtin_math(argv, io)),
+        "count" => .Some(builtin_count(argv, io)),
+        "string" => .Some(builtin_string(argv, io)),
+        "break" => {
+            sh.flow = .Break
+            .Some(0i32)
+        }
+        "continue" => {
+            sh.flow = .Continue
+            .Some(0i32)
+        }
+        "return" => {
+            sh.flow = .Return
+            sh.flow_status = status_arg(argv)
+            .Some(sh.flow_status)
+        }
+        "exit" => {
+            sh.flow = .Exit
+            sh.flow_status = status_arg(argv)
+            .Some(sh.flow_status)
+        }
+        _ => .None,
+    }
+}
+
+priv fn status_arg(argv: Vec<str>) -> i32 {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let v: i64 = int_or(argv[1].clone(), 0i64)
+    if v < 0i64 { 0i32 } else { v.to_i32() }
+}
+
+pub fn int_or(text: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and jobs
+
+priv fn run_block(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let prev_link: Option<lang.Link> = .None
+    for i in 0..block.jobs.len() {
+        if sh.flow != .Normal {
+            break
+        }
+        let job: lang.Job = block.jobs[i].clone()
+        let should_run: bool = match prev_link {
+            .Some(.And) => sh.status == 0i32,
+            .Some(.Or) => sh.status != 0i32,
+            _ => true,
+        }
+        if should_run {
+            sh.status = run_job(mut sh, job.clone(), io)
+        }
+        prev_link = .Some(job.link)
+    }
+    sh.status
+}
+
+priv fn run_job(mut sh: shell.Shell, job: lang.Job, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if job.background {
+        write_stream(io.stderr, "brash: background jobs are not supported\n")
+        sh.status = 2i32
+        return 2i32
+    }
+    let status: i32 = run_pipeline(mut sh, job.stages, io)
+    let final: i32 = if job.negate {
+        if status == 0i32 { 1i32 } else { 0i32 }
+    } else {
+        status
+    }
+    sh.status = final
+    final
+}
+
+priv fn run_pipeline(mut sh: shell.Shell, stages: Vec<lang.Stage>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if stages.is_empty() {
+        return 0i32
+    }
+    let statuses: Vec<i32> = []
+    let held: Vec<i32> = []
+    let in_fd: i32 = io.stdin
+    for i in 0..stages.len() {
+        let last: bool = i + 1u64 >= stages.len()
+        let out_fd: i32 = io.stdout
+        if !last {
+            let made: Result<i32, i32> = shell.job.memfd()
+            match made {
+                .Ok(fd) => {
+                    out_fd = fd
+                    held.push(fd)
+                }
+                .Err(_) => {
+                    write_stream(io.stderr, "brash: cannot create a pipeline buffer\n")
+                    return 2i32
+                }
+            }
+        }
+        let status: i32 = run_stage(mut sh, stages[i].clone(), in_fd, out_fd, io)
+        statuses.push(status)
+        if sh.flow != .Normal {
+            break
+        }
+        if !last {
+            let _ = shell.job.seek_fd(out_fd, 0i64)
+            in_fd = out_fd
+        }
+    }
+    for fd in held {
+        let _ = shell.job.close_fd(fd)
+    }
+    sh.pipestatus = statuses.clone()
+    if statuses.is_empty() {
+        return 0i32
+    }
+    statuses[statuses.len() - 1u64]
+}
+
+// ---------------------------------------------------------------------------
+// Stages and redirects
+
+priv fn run_stage(mut sh: shell.Shell, move stage: lang.Stage, stdin: i32, stdout: i32, outer: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let io: shell.Io = shell.Io { stdin, stdout, stderr: outer.stderr }
+    let opened: Vec<i32> = []
+    for i in 0..stage.redirects.len() {
+        let r: lang.Redirect = stage.redirects[i].clone()
+        match redirect_file(mut sh, r.clone(), outer) {
+            .None => return 124i32,
+            .Some(path) => {
+                if r.op is .Read {
+                    match open_path(path, .Read) {
+                        .Some(fd) => {
+                            io.stdin = fd
+                            opened.push(fd)
+                        }
+                        .None => {
+                            write_stream(outer.stderr, "brash: cannot read ${path}\n")
+                            return 1i32
+                        }
+                    }
+                } else {
+                    let how: std.sys.OpenHow = match r.op {
+                        .Append => .Append,
+                        .NoClobber => .CreateNew,
+                        .Dup => {
+                            let fd: i32 = dup_target(path)
+                            match r.fd {
+                                0i32 => io.stdin = fd,
+                                1i32 => io.stdout = fd,
+                                2i32 => io.stderr = fd,
+                                _ => (),
+                            }
+                            continue
+                        }
+                        .Close => {
+                            match r.fd {
+                                0i32 => io.stdin = -1i32,
+                                1i32 => io.stdout = -1i32,
+                                2i32 => io.stderr = -1i32,
+                                _ => (),
+                            }
+                            continue
+                        }
+                        _ => .Truncate,
+                    }
+                    match open_path(path, how) {
+                        .Some(fd) => {
+                            match r.fd {
+                                0i32 => io.stdin = fd,
+                                1i32 => io.stdout = fd,
+                                _ => io.stderr = fd,
+                            }
+                            opened.push(fd)
+                        }
+                        .None => {
+                            write_stream(outer.stderr, "brash: cannot write ${path}\n")
+                            return 1i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let status: i32 = run_node(mut sh, move stage.node, io)
+    for fd in opened {
+        let _ = shell.job.close_fd(fd)
+    }
+    status
+}
+
+/// The redirect's expanded path, or `.None` (with 124 already recorded).
+priv fn redirect_file(mut sh: shell.Shell, r: lang.Redirect, outer: shell.Io) -> Option<str> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if r.op is .Dup || r.op is .Close {
+        return .Some("")
+    }
+    let target: Option<str> = match r.target {
+        .Some(w) => expand_target(mut sh, w, outer),
+        .None => .None,
+    }
+    if target is .None && r.op != .Close {
+        return .None
+    }
+    target
+}
+
+/// Redirect targets are one path; no glob and no list.
+priv fn expand_target(mut sh: shell.Shell, w: lang.Word, outer: shell.Io) -> Option<str> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let vals: Option<Vec<str>> = expand_words(mut sh, [w.clone()], lang.expand.GlobMiss.Ignore, outer)
+    match vals {
+        .Some(values) => if values.is_empty() { .None } else { .Some(values[0].clone()) },
+        .None => .None,
+    }
+}
+
+priv fn dup_target(text: str) -> i32 {
+    int_or(text, -1i64).to_i32()
+}
+
+priv fn open_path(path: str, how: std.sys.OpenHow) -> Option<i32> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+priv fn run_node(mut sh: shell.Shell, move node: lang.Node, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    match node {
+        .Simple { assigns, words } => run_simple(mut sh, assigns, words, io),
+        .Begin { body } => run_block(mut sh, body, io),
+        .If { arms, other } => run_if(mut sh, arms, other, io),
+        .While { cond, body } => run_while(mut sh, cond, body, io),
+        .For { name, items, body } => run_for(mut sh, name, items, body, io),
+        .Switch { value, cases } => run_switch(mut sh, move value, cases, io),
+        .Function { header, body, .. } => define_function(mut sh, header, move body),
+    }
+}
+
+priv fn run_if(mut sh: shell.Shell, arms: Vec<lang.Arm>, other: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    for i in 0..arms.len() {
+        let arm: lang.Arm = arms[i].clone()
+        let cond: i32 = run_block(mut sh, arm.cond, io)
+        if cond == 0i32 {
+            return run_block(mut sh, arm.body, io)
+        }
+    }
+    if other.jobs.is_empty() {
+        0i32
+    } else {
+        run_block(mut sh, other, io)
+    }
+}
+
+priv fn run_while(mut sh: shell.Shell, cond: lang.Block, body: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let status: i32 = 0i32
+    loop {
+        let c: i32 = run_block(mut sh, cond.clone(), io)
+        if c != 0i32 {
+            break
+        }
+        status = run_block(mut sh, body.clone(), io)
+        if sh.flow is .Break {
+            sh.flow = .Normal
+            break
+        }
+        if sh.flow is .Continue {
+            sh.flow = .Normal
+        } else if sh.flow != .Normal {
+            break
+        }
+    }
+    status
+}
+
+priv fn run_for(mut sh: shell.Shell, name: str, items: Vec<lang.Word>, body: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let expanded: Option<Vec<str>> = expand_words(mut sh, items, lang.expand.GlobMiss.Ignore, io)
+    let values: Vec<str> = match expanded {
+        .Some(v) => v,
+        .None => [],
+    }
+    let status: i32 = 0i32
+    for i in 0..values.len() {
+        set_loop_var(mut sh, name, values[i].clone())
+        status = run_block(mut sh, body.clone(), io)
+        if sh.flow is .Break {
+            sh.flow = .Normal
+            break
+        }
+        if sh.flow is .Continue {
+            sh.flow = .Normal
+            continue
+        }
+        if sh.flow != .Normal {
+            break
+        }
+    }
+    status
+}
+
+priv fn run_switch(mut sh: shell.Shell, move value: lang.Word, cases: Vec<lang.Case>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let subject: Option<Vec<str>> = expand_words(mut sh, [value], lang.expand.GlobMiss.Ignore, io)
+    let text: str = match subject {
+        .Some(vals) => if vals.is_empty() { "" } else { vals[0].clone() },
+        .None => "",
+    }
+    for i in 0..cases.len() {
+        let c: lang.Case = cases[i].clone()
+        for k in 0..c.patterns.len() {
+            let pattern: str = lang.expand.word_text(c.patterns[k].clone())
+            if match_pattern(pattern, text) {
+                return run_block(mut sh, c.body, io)
+            }
+        }
+    }
+    0i32
+}
+
+priv fn define_function(mut sh: shell.Shell, header: Vec<lang.Word>, move body: lang.Block) -> i32 {
+    if header.is_empty() {
+        return 0i32
+    }
+    let name: str = lang.expand.word_text(header[0].clone())
+    sh.functions.insert(name, move body)
+    0i32
+}
+
+priv fn set_loop_var(mut sh: shell.Shell, name: str, value: str) {
+    shell.Shell.set(mut sh, name, [value.clone()], .None, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Simple commands
+
+priv fn run_simple(mut sh: shell.Shell, assigns: Vec<lang.Assign>, words: Vec<lang.Word>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let env_assigns: Vec<(str, str)> = []
+    for i in 0..assigns.len() {
+        let a: lang.Assign = assigns[i].clone()
+        let expanded: Option<Vec<str>> = expand_words(mut sh, [a.value], lang.expand.GlobMiss.Ignore, io)
+        let values: Vec<str> = match expanded {
+            .Some(v) => v,
+            .None => [],
+        }
+        env_assigns.push((a.name.clone(), std.text.join(values, " ")))
+    }
+    if words.is_empty() {
+        for pair in env_assigns {
+            let name: str = pair.0.clone()
+            let value: str = pair.1.clone()
+            shell.Shell.set(mut sh, name, [value], .Some(.Global), .None)
+        }
+        return 0i32
+    }
+    let first: Option<Vec<str>> = expand_words(mut sh, [words[0].clone()], lang.expand.GlobMiss.Report, io)
+    let argv: Vec<str> = match first {
+        .Some(v) => v,
+        .None => return sh.status,
+    }
+    if argv.is_empty() {
+        return sh.status
+    }
+    let cmd: str = argv[0].clone()
+    let miss: lang.expand.GlobMiss = if ignores_glob(cmd) { lang.expand.GlobMiss.Ignore } else { lang.expand.GlobMiss.Report }
+    let rest: Option<Vec<str>> = expand_words(mut sh, words.slice(1u64, words.len()), miss, io)
+    match rest {
+        .Some(values) => {
+            for k in 0..values.len() {
+                argv.push(values[k].clone())
+            }
+        }
+        .None => return sh.status,
+    }
+    if run_builtin(mut sh, argv.clone(), io) is .Some(code) {
+        return code
+    }
+    let body: Option<lang.Block> = match sh.functions.get_cloned(cmd) {
+        .Some(b) => .Some(b),
+        .None => .None,
+    }
+    if body is .Some(found) {
+        return call_function(mut sh, cmd, argv, found, io)
+    }
+    if autoload(mut sh, cmd, io) {
+        match sh.functions.get_cloned(cmd) {
+            .Some(b) => return call_function(mut sh, cmd, argv, b.clone(), io),
+            .None => (),
+        }
+    }
+    spawn_external(mut sh, argv, env_assigns, io)
+}
+
+priv fn ignores_glob(cmd: str) -> bool {
+    cmd == "set" || cmd == "count"
+}
+
+priv fn call_function(mut sh: shell.Shell, name: str, argv: Vec<str>, body: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let args: Vec<str> = if argv.is_empty() { [] } else { argv.slice(1u64, argv.len()) }
+    let old_argv: Vec<str> = sh.argv.clone()
+    let old_flow: shell.Flow = sh.flow
+    sh.argv = args.clone()
+    sh.scopes.push(Map.new())
+    let at: u64 = sh.scopes.len() - 1u64
+    sh.scopes[at].insert("argv", args.clone())
+    sh.flow = .Normal
+    let status: i32 = run_block(mut sh, body, io)
+    if sh.flow is .Return {
+        status = sh.flow_status
+        sh.flow = old_flow
+    } else if sh.flow is .Exit {
+        return status
+    } else {
+        sh.flow = old_flow
+    }
+    sh.argv = old_argv
+    if !sh.scopes.is_empty() {
+        sh.scopes = sh.scopes.slice(0u64, sh.scopes.len() - 1u64)
+    }
+    let _ = name
+    status
+}
+
+/// Fish function autoload: read `~/.config/fish/functions/<name>.fish` on first call.
+priv fn autoload(mut sh: shell.Shell, name: str, io: shell.Io) -> bool needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let home: Option<str> = std.sys.Env.var("HOME")
+    let .Some(home_dir) = home else { return false }
+    let path: str = "${home_dir}/.config/fish/functions/${name}.fish"
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return false
+    }
+    let source: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let parsed: lang.Parsed = lang.parse(source)
+    if !parsed.errors.is_empty() {
+        return false
+    }
+    let _ = run_block(mut sh, parsed.block, io)
+    sh.functions.contains(name)
+}
+
+priv fn spawn_external(mut sh: shell.Shell, argv: Vec<str>, assigns: Vec<(str, str)>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let env: Vec<str> = build_env(sh, assigns)
+    let pairs: Vec<(i32, i32)> = [(0i32, io.stdin), (1i32, io.stdout), (2i32, io.stderr)]
+    let spawned: Result<i32, i32> = shell.job.spawn(argv.clone(), env, pairs, 0i32, -1i32)
+    match spawned {
+        .Ok(pid) => {
+            let waited: Result<shell.job.Status, i32> = shell.job.wait(pid, true)
+            match waited {
+                .Ok(st) => match st.kind {
+                    .Exit => st.value,
+                    .Signal => 128i32 + st.value,
+                    .Stopped => 128i32 + st.value,
+                    _ => 0i32,
+                },
+                .Err(_) => 1i32,
+            }
+        }
+        .Err(errno) => {
+            if errno == 2i32 || errno == 20i32 {
+                write_stream(io.stderr, "brash: Unknown command: ${argv[0]}\n")
+                sh.status = 127i32
+                127i32
+            } else {
+                write_stream(io.stderr, "brash: ${argv[0]}: ${errno}\n")
+                sh.status = 126i32
+                126i32
+            }
+        }
+    }
+}
+
+priv fn build_env(sh: shell.Shell, assigns: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    if assigns.is_empty() && sh.exported.is_empty() {
+        return []
+    }
+    let map: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        map.insert(pair.0.clone(), pair.1.clone())
+    }
+    for name in sh.exported.items_view() {
+        match sh.vars.get_cloned(name) {
+            .Some(values) => map.insert(name.clone(), std.text.join(values.clone(), " ")),
+            .None => (),
+        }
+    }
+    for pair in assigns {
+        map.insert(pair.0.clone(), pair.1.clone())
+    }
+    let out: Vec<str> = []
+    for key in map.keys_view() {
+        match map.get_cloned(key) {
+            .Some(value) => out.push("${key}=${value}"),
+            .None => (),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+
+pub fn write_stream(fd: i32, text: str) needs { shell.job.JobSys } {
+    if fd < 0i32 {
+        return
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = shell.job.write_fd(fd, bytes)
+}
