@@ -1,0 +1,514 @@
+/// Behavior tests for `lang.expand`, fish word expansion.
+///
+/// Fish 3.7 is the reference: every expectation below was checked with
+/// `fish --no-config -c`. Variables, command substitution output and directory
+/// listings come from a hand-built `Lookup`, so these tests touch no system state.
+namespace lang.expand_tests
+
+priv struct VarEntry { name: str, values: Vec<str> }
+priv struct OutEntry { command: str, text: str }
+priv struct DirEntry { path: str, entries: Vec<lang.expand.Entry> }
+priv struct HomeEntry { user: str, path: str }
+
+priv struct Fake {
+    vars: Vec<VarEntry>,
+    outs: Vec<OutEntry>,
+    dirs: Vec<DirEntry>,
+    homes: Vec<HomeEntry>,
+}
+
+/// The first argument of a parsed simple command (the word after the command name).
+priv fn arg(src: str) -> lang.Word {
+    let p: lang.Parsed = lang.parse(src)
+    if p.block.jobs.is_empty() {
+        return lang.Word { parts: [], start: 0u64, end: 0u64 }
+    }
+    if p.block.jobs[0].stages.is_empty() {
+        return lang.Word { parts: [], start: 0u64, end: 0u64 }
+    }
+    match p.block.jobs[0].stages[0].node {
+        .Simple { words, .. } => if words.is_empty() {
+            lang.Word { parts: [], start: 0u64, end: 0u64 }
+        } else {
+            let words: Vec<lang.Word> = words.clone()
+            if words.len() > 1u64 {
+                words[1].clone()
+            } else {
+                words[0].clone()
+            }
+        },
+        _ => lang.Word { parts: [], start: 0u64, end: 0u64 },
+    }
+}
+
+priv fn args_of(src: str) -> Vec<lang.Word> {
+    let p: lang.Parsed = lang.parse(src)
+    if p.block.jobs.is_empty() || p.block.jobs[0].stages.is_empty() {
+        return []
+    }
+    match p.block.jobs[0].stages[0].node {
+        .Simple { words, .. } => words.clone(),
+        _ => [],
+    }
+}
+
+priv fn cmd_key(block: lang.Block) -> str {
+    if block.jobs.is_empty() || block.jobs[0].stages.is_empty() {
+        return ""
+    }
+    match block.jobs[0].stages[0].node {
+        .Simple { words, .. } => if words.is_empty() {
+            ""
+        } else {
+            lang.expand.word_text(words[0].clone())
+        },
+        _ => "",
+    }
+}
+
+impl lang.expand.Lookup for Fake {
+    fn var(lookup: Fake, name: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for i in 0..lookup.vars.len() {
+            if lookup.vars[i].name == name {
+                out.append_move(lookup.vars[i].values.clone())
+            }
+        }
+        out
+    }
+    fn output(lookup: Fake, block: lang.Block) -> str {
+        let key: str = cmd_key(block)
+        for i in 0..lookup.outs.len() {
+            if lookup.outs[i].command == key {
+                return lookup.outs[i].text.clone()
+            }
+        }
+        ""
+    }
+    fn list(lookup: Fake, dir: str) -> Option<Vec<lang.expand.Entry>> {
+        for i in 0..lookup.dirs.len() {
+            if lookup.dirs[i].path == dir {
+                return .Some(lookup.dirs[i].entries.clone())
+            }
+        }
+        .None
+    }
+    fn home(lookup: Fake, user: str) -> Option<str> {
+        for i in 0..lookup.homes.len() {
+            if lookup.homes[i].user == user {
+                return .Some(lookup.homes[i].path.clone())
+            }
+        }
+        .None
+    }
+}
+
+priv fn empty() -> Fake {
+    Fake { vars: [], outs: [], dirs: [], homes: [] }
+}
+
+priv fn var_on(f: Fake, name: str, values: Vec<str>) -> Fake {
+    let vars: Vec<VarEntry> = f.vars.clone()
+    vars.push(VarEntry { name: name.clone(), values: values.clone() })
+    Fake { vars: vars, outs: f.outs.clone(), dirs: f.dirs.clone(), homes: f.homes.clone() }
+}
+
+priv fn out_on(f: Fake, command: str, text: str) -> Fake {
+    let outs: Vec<OutEntry> = f.outs.clone()
+    outs.push(OutEntry { command: command.clone(), text: text.clone() })
+    Fake { vars: f.vars.clone(), outs: outs, dirs: f.dirs.clone(), homes: f.homes.clone() }
+}
+
+priv fn ent(name: str, dir: bool) -> lang.expand.Entry {
+    lang.expand.Entry { name: name.clone(), dir: dir }
+}
+
+priv fn dir_on(f: Fake, path: str, entries: Vec<lang.expand.Entry>) -> Fake {
+    let dirs: Vec<DirEntry> = f.dirs.clone()
+    dirs.push(DirEntry { path: path.clone(), entries: entries.clone() })
+    Fake { vars: f.vars.clone(), outs: f.outs.clone(), dirs: dirs, homes: f.homes.clone() }
+}
+
+priv fn home_on(f: Fake, user: str, path: str) -> Fake {
+    let homes: Vec<HomeEntry> = f.homes.clone()
+    homes.push(HomeEntry { user: user.clone(), path: path.clone() })
+    Fake { vars: f.vars.clone(), outs: f.outs.clone(), dirs: f.dirs.clone(), homes: homes }
+}
+
+priv fn one(f: Fake, src: str) -> Vec<str> {
+    lang.expand.word(f, arg(src), .Report) catch { lang.expand.ExpandError { .. } => [] }
+}
+
+/// A small tree: three files, a directory, and a hidden entry.
+priv fn tree() -> Fake {
+    dir_on(dir_on(empty(), "", [
+        ent(".dot", false),
+        ent("A", false),
+        ent("a", false),
+        ent("a.txt", false),
+        ent("b.txt", false),
+        ent("c.md", false),
+        ent("sub", true),
+    ]), "sub", [
+        ent("deep", true),
+        ent("x.txt", false),
+    ])
+}
+
+/// The same tree one level deeper, for `**` recursion order.
+priv fn deep_tree() -> Fake {
+    dir_on(dir_on(dir_on(empty(), "", [
+        ent("a.txt", false),
+        ent("b.txt", false),
+        ent("c.md", false),
+        ent("sub", true),
+    ]), "sub", [
+        ent("deep", true),
+        ent("x.txt", false),
+    ]), "sub/deep", [
+        ent("y.txt", false),
+    ])
+}
+
+priv fn no_match_message(src: str) -> str {
+    let f: Fake = empty()
+    let r: Result<Vec<str>, lang.expand.ExpandError> = try lang.expand.word(f, arg(src), .Report)
+    match r {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => "",
+    }
+}
+
+// Literal words and quotes.
+
+test "a plain literal word expands to itself" {
+    assert one(empty(), "echo hi") == ["hi"]
+}
+
+test "single quotes keep spaces in one argument" {
+    assert one(empty(), "echo 'a b'") == ["a b"]
+}
+
+test "an escaped star is literal and never globs" {
+    assert one(empty(), "echo \\*") == ["*"]
+}
+
+test "a quoted star is literal and never globs" {
+    assert one(empty(), "echo '*'") == ["*"]
+}
+
+test "a quoted empty string is one empty argument" {
+    assert one(empty(), "echo ''") == [""]
+}
+
+// Variables.
+
+test "an unquoted variable yields one argument per element" {
+    let f: Fake = var_on(empty(), "v", ["a", "b c"])
+    assert one(f, "echo $$v") == ["a", "b c"]
+}
+
+test "a quoted variable joins its elements with spaces" {
+    let f: Fake = var_on(empty(), "v", ["a", "b c"])
+    assert one(f, "echo \"$$v\"") == ["a b c"]
+}
+
+test "a quoted single-element variable does not split on spaces" {
+    let f: Fake = var_on(empty(), "v", ["x y z"])
+    assert one(f, "echo $$v") == ["x y z"]
+}
+
+test "an empty unquoted variable deletes the word" {
+    let f: Fake = var_on(empty(), "e", [])
+    assert one(f, "echo pre$$e") == []
+}
+
+test "an empty quoted variable leaves its neighbours" {
+    let f: Fake = var_on(empty(), "e", [])
+    assert one(f, "echo pre\"$$e\"post") == ["prepost"]
+}
+
+test "literal text is prefixed to every variable element" {
+    let f: Fake = var_on(empty(), "v", ["a", "b"])
+    assert one(f, "echo pre$$v") == ["prea", "preb"]
+}
+
+test "an unknown variable is empty" {
+    assert one(empty(), "echo $$nope") == []
+}
+
+test "an unknown quoted variable is one empty argument" {
+    assert one(empty(), "echo \"$$nope\"") == [""]
+}
+
+test "an indirect variable expands each name element's variable" {
+    let f: Fake = var_on(var_on(var_on(empty(), "n", ["v", "w"]), "v", ["1", "2"]), "w", ["8"])
+    assert one(f, "echo $$$$n") == ["1", "2", "8"]
+}
+
+// Command substitution.
+
+test "unquoted command output splits on newlines" {
+    let f: Fake = out_on(empty(), "printf", "a\nb\n")
+    assert one(f, "echo (printf)") == ["a", "b"]
+}
+
+test "command output keeps blank lines and drops one trailing newline" {
+    let f: Fake = out_on(empty(), "printf", "a\n\n")
+    assert one(f, "echo (printf)") == ["a", ""]
+}
+
+test "empty command output contributes no argument" {
+    let f: Fake = out_on(empty(), "printf", "")
+    assert one(f, "echo (printf)") == []
+}
+
+test "quoted command substitution keeps newlines and trims trailing ones" {
+    let f: Fake = out_on(empty(), "printf", "a\nb\n\n")
+    assert one(f, "echo \"$$(printf)\"") == ["a\nb"]
+}
+
+test "command substitution inside a word multiplies the word" {
+    let f: Fake = out_on(empty(), "printf", "a\nb\n")
+    assert one(f, "echo pre(printf)post") == ["preapost", "prebpost"]
+}
+
+// Slices.
+
+test "a slice selects, counts from the end and ignores out-of-range" {
+    let f: Fake = var_on(empty(), "v", ["a", "b", "c"])
+    assert one(f, "echo $$v[2]") == ["b"]
+    assert one(f, "echo $$v[-1]") == ["c"]
+    assert one(f, "echo $$v[4]") == []
+}
+
+test "a range slice includes both ends and clamps the far end" {
+    let f: Fake = var_on(empty(), "v", ["a", "b", "c"])
+    assert one(f, "echo $$v[1..2]") == ["a", "b"]
+    assert one(f, "echo $$v[1..9]") == ["a", "b", "c"]
+}
+
+test "open range slices take the first or last element as the missing end" {
+    let f: Fake = var_on(empty(), "v", ["a", "b", "c"])
+    assert one(f, "echo $$v[..2]") == ["a", "b"]
+    assert one(f, "echo $$v[2..]") == ["b", "c"]
+    assert one(f, "echo $$v[..]") == ["a", "b", "c"]
+}
+
+test "a backwards range slice reverses the list" {
+    let f: Fake = var_on(empty(), "v", ["a", "b", "c"])
+    assert one(f, "echo $$v[3..2]") == ["c", "b"]
+}
+
+test "an empty slice expands to nothing" {
+    let f: Fake = var_on(empty(), "v", ["a", "b"])
+    assert one(f, "echo $$v[]") == []
+}
+
+test "a slice index can be a variable or a command substitution" {
+    let f: Fake = var_on(var_on(empty(), "v", ["a", "b"]), "i", ["2"])
+    assert one(f, "echo $$v[$$i]") == ["b"]
+    let g: Fake = out_on(var_on(empty(), "v", ["a", "b"]), "printf", "2")
+    assert one(g, "echo $$v[(printf)]") == ["b"]
+}
+
+test "index zero is an error, as in fish" {
+    let f: Fake = var_on(empty(), "v", ["a"])
+    let r: Result<Vec<str>, lang.expand.ExpandError> = try lang.expand.word(f, arg("echo $$v[0]"), .Report)
+    assert r.is_err()
+    assert (match r { .Err(e) => e.message.contains("array indices start at 1"), .Ok(_) => false })
+}
+
+test "a non-numeric index is an error" {
+    let f: Fake = var_on(empty(), "v", ["a"])
+    let r: Result<Vec<str>, lang.expand.ExpandError> = try lang.expand.word(f, arg("echo $$v[abc]"), .Report)
+    assert r.is_err()
+    assert (match r { .Err(e) => e.message.contains("Invalid index value"), .Ok(_) => false })
+}
+
+test "a second slice after a variable is literal text" {
+    let f: Fake = var_on(empty(), "v", ["a", "b"])
+    assert one(f, "echo $$v[1][2]") == ["a[2]"]
+}
+
+test "a quoted variable slice joins the selected elements" {
+    let f: Fake = var_on(empty(), "v", ["a", "b", "c"])
+    assert one(f, "echo \"$$v[1..2]\"") == ["a b"]
+}
+
+test "a command substitution can be sliced" {
+    let f: Fake = out_on(empty(), "printf", "a\nb\n")
+    assert one(f, "echo (printf)[2]") == ["b"]
+}
+
+// Braces.
+
+test "adjacent braces expand as a right-outer cartesian product" {
+    assert one(empty(), "echo {a,b}{1,2}") == ["a1", "b1", "a2", "b2"]
+}
+
+test "three braces stay right-outer" {
+    assert one(empty(), "echo {a,b}{1,2}{x,y}") == [
+        "a1x", "b1x", "a2x", "b2x", "a1y", "b1y", "a2y", "b2y",
+    ]
+}
+
+test "a trailing empty brace item is kept" {
+    assert one(empty(), "echo {a,}") == ["a", ""]
+}
+
+test "brace items expand variables and commands" {
+    let f: Fake = out_on(var_on(empty(), "v", ["1", "2"]), "printf", "a")
+    assert one(f, "echo {$$v}") == ["1", "2"]
+    assert one(f, "echo {(printf),b}") == ["a", "b"]
+}
+
+test "a quoted brace is literal text" {
+    assert one(empty(), "echo \"{a,b}\"") == ["{a,b}"]
+}
+
+test "braces are expanded before tilde, so a brace item keeps the tilde" {
+    let f: Fake = home_on(empty(), "", "/home/me")
+    assert one(f, "echo {x,~}/y") == ["x/y", "~/y"]
+}
+
+test "a tilde before a brace stays literal" {
+    let f: Fake = home_on(empty(), "", "/home/me")
+    assert one(f, "echo ~{a,b}/y") == ["~a/y", "~b/y"]
+}
+
+test "brace items glob and a non-matching item is dropped silently" {
+    let f: Fake = dir_on(empty(), "", [ent("a.txt", false), ent("b", false)])
+    assert one(f, "echo {a*.txt,b}") == ["a.txt", "b"]
+}
+
+test "a word whose every brace-glob variant misses is an error" {
+    let f: Fake = empty()
+    let r: Result<Vec<str>, lang.expand.ExpandError> = try lang.expand.word(f, arg("echo {zzz*,qqq*}"), .Report)
+    assert r.is_err()
+    assert (match r { .Err(e) => e.message.contains("No matches for wildcard"), .Ok(_) => false })
+}
+
+// Tilde.
+
+test "a lone tilde is the home directory" {
+    let f: Fake = home_on(empty(), "", "/home/me")
+    assert one(f, "echo ~") == ["/home/me"]
+}
+
+test "a tilde before a slash path is the home directory" {
+    let f: Fake = home_on(empty(), "", "/home/me")
+    assert one(f, "echo ~/sub") == ["/home/me/sub"]
+}
+
+test "a named user tilde resolves through Lookup" {
+    let f: Fake = home_on(empty(), "root", "/root")
+    assert one(f, "echo ~root") == ["/root"]
+    assert one(f, "echo ~root/x") == ["/root/x"]
+}
+
+test "an unknown user tilde stays literal" {
+    assert one(empty(), "echo ~nobody") == ["~nobody"]
+    assert one(empty(), "echo ~nobody/x") == ["~nobody/x"]
+}
+
+test "a tilde before a variable or a brace stays literal" {
+    let f: Fake = home_on(var_on(empty(), "v", ["1"]), "", "/home/me")
+    assert one(f, "echo ~$$v") == ["~1"]
+    assert one(f, "echo ~{a,b}") == ["~a", "~b"]
+}
+
+// Globs.
+
+test "a glob lists matches in case-insensitive order" {
+    let f: Fake = tree()
+    assert one(f, "echo *.txt") == ["a.txt", "b.txt"]
+}
+
+test "the sort breaks a case tie with the exact bytes" {
+    let f: Fake = dir_on(empty(), "", [
+        ent("zeta", false),
+        ent("beta", false),
+        ent("Beta", false),
+        ent("alpha", false),
+        ent("Alpha", false),
+    ])
+    assert one(f, "echo *") == ["Alpha", "alpha", "Beta", "beta", "zeta"]
+}
+
+test "hidden entries need a leading dot in the pattern" {
+    let f: Fake = tree()
+    assert one(f, "echo *") == ["A", "a", "a.txt", "b.txt", "c.md", "sub"]
+    assert one(f, "echo .*") == [".dot"]
+}
+
+test "a question mark matches one character" {
+    let f: Fake = tree()
+    assert one(f, "echo ?.md") == ["c.md"]
+}
+
+test "a glob with no match is an error with fish's message" {
+    let m: str = no_match_message("echo *.nope")
+    assert m.contains("No matches for wildcard '*.nope'")
+    assert m.contains("help wildcards-globbing")
+}
+
+test "the lenient policy turns a glob miss into nothing" {
+    let f: Fake = tree()
+    let got: Vec<str> = lang.expand.word(f, arg("echo *.nope"), .Ignore) catch { lang.expand.ExpandError { .. } => ["bad"] }
+    assert got == []
+}
+
+test "double star recurses depth-first" {
+    let f: Fake = deep_tree()
+    assert one(f, "echo **") == [
+        "a.txt", "b.txt", "c.md", "sub", "sub/deep", "sub/deep/y.txt", "sub/x.txt",
+    ]
+}
+
+test "double star before a name matches zero or more directories" {
+    let f: Fake = deep_tree()
+    assert one(f, "echo **/*.txt") == ["a.txt", "b.txt", "sub/deep/y.txt", "sub/x.txt"]
+}
+
+test "a literal directory prefix scopes the glob" {
+    let f: Fake = deep_tree()
+    assert one(f, "echo sub/*.txt") == ["sub/x.txt"]
+}
+
+test "a variable supplies the literal prefix of a glob" {
+    let f: Fake = var_on(tree(), "q", ["a"])
+    assert one(f, "echo $$q*.txt") == ["a.txt"]
+}
+
+test "a wildcard that came from a variable value is not a glob" {
+    let f: Fake = var_on(tree(), "p", ["*.txt"])
+    assert one(f, "echo $$p") == ["*.txt"]
+}
+
+test "a wildcard that came from command output is not a glob" {
+    let f: Fake = out_on(tree(), "printf", "*.txt\n")
+    assert one(f, "echo (printf)") == ["*.txt"]
+}
+
+test "a dot-slash prefix is preserved in glob results" {
+    let f: Fake = tree()
+    assert one(f, "echo ./*.txt") == ["./a.txt", "./b.txt"]
+}
+
+test "a trailing slash keeps only directories and the slash" {
+    let f: Fake = deep_tree()
+    assert one(f, "echo */") == ["sub/"]
+}
+
+test "adjacent literals and wildcards concatenate before globbing" {
+    let f: Fake = tree()
+    assert one(f, "echo \"a\"*") == ["a", "a.txt"]
+    assert one(f, "echo a**") == ["a", "a.txt"]
+}
+
+test "expand_words expands every word in order" {
+    let f: Fake = var_on(empty(), "v", ["x", "y"])
+    let got: Vec<str> = lang.expand.words(f, args_of("echo a $$v b"), .Report) catch { lang.expand.ExpandError { .. } => ["bad"] }
+    assert got == ["echo", "a", "x", "y", "b"]
+}

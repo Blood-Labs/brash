@@ -1,0 +1,683 @@
+/// Fish word expansion: `lang.Word` to the argument strings a command receives.
+///
+/// Pure: variables, command substitution output and directory listings arrive through
+/// the caller's `Lookup`, so no system access happens here.
+///
+/// Fish 3.7 is the black-box specification. Expansion follows fish's order:
+/// command substitution, variables and slices, braces, `~`, then globs. Each part
+/// expands to a list and the parts combine as a cartesian product whose rightmost
+/// list-producing part is the outer loop: `{a,b}{1,2}` gives `a1 b1 a2 b2`, and
+/// `$a$b` gives `1x 2x 1y 2y` for `a=1 2`, `b=x y`. Brace expansion runs before
+/// `~`, so a `~` inside `{...}` stays literal.
+///
+/// Globs only act on wildcard characters written in the word itself (`*`, `**`,
+/// `?`); wildcards that arrive through a variable or command output stay literal.
+/// `**` as a whole path component matches zero or more directories; inside a
+/// component it behaves like `*`, as fish does. Matches sort case-insensitively
+/// and then by exact byte so the order is deterministic.
+///
+/// A wildcard that matches nothing is fish's error (exit 124) under
+/// `GlobMiss.Report`; `set`, `for` and `count` pass `GlobMiss.Ignore`, where such a
+/// word simply contributes no argument. Brace items always use the lenient rule,
+/// as fish drops them silently. Errors carry fish's wording so the caller can
+/// print exactly the missing-match, invalid-index and index-zero messages.
+namespace lang.expand
+
+/// One directory entry as the caller's listing reports it.
+pub struct Entry {
+    pub name: str,
+    pub dir: bool,
+}
+
+/// What expansion needs from the caller. Implementations live in the shell; tests
+/// build a fake, so this module never touches the system.
+pub trait Lookup {
+    fn var(lookup: Self, name: str) -> Vec<str>
+    fn output(lookup: Self, block: lang.Block) -> str
+    fn list(lookup: Self, dir: str) -> Option<Vec<Entry>>
+    fn home(lookup: Self, user: str) -> Option<str>
+}
+
+/// What a wildcard with no match does.
+@derive(Copy, std.Eq)
+pub enum GlobMiss {
+    /// fish's default: the command is not run and reports exit 124.
+    Report,
+    /// `set`, `for`, `count`: the word expands to nothing.
+    Ignore,
+}
+
+/// One expansion failure. `message` is fish's own wording.
+pub struct ExpandError {
+    pub message: str,
+}
+
+/// A partially expanded string and whether its wildcard bytes still need globbing.
+priv struct Item {
+    text: str,
+    glob: bool,
+}
+
+/// Expand one word.
+pub fn word<L: Lookup>(lookup: L, w: lang.Word, miss: GlobMiss) -> Vec<str> fails { ExpandError } {
+    word_strings(lookup, w, false, miss)?
+}
+
+/// Expand a command's words in order, concatenating each word's results.
+pub fn words<L: Lookup>(lookup: L, ws: Vec<lang.Word>, miss: GlobMiss) -> Vec<str> fails { ExpandError } {
+    let out: Vec<str> = []
+    for i in 0..ws.len() {
+        let one: Vec<str> = word_strings(lookup, ws[i].clone(), false, miss)?
+        for k in 0..one.len() {
+            out.push(one[k].clone())
+        }
+    }
+    out
+}
+
+/// The word rendered back from its parts, used in fish's missing-match message.
+/// Command bodies render as `()`, so a wildcard word that contains a command
+/// substitution reports an approximate pattern.
+pub fn word_text(w: lang.Word) -> str {
+    let out: str = ""
+    for i in 0..w.parts.len() {
+        part_text(mut out, w.parts[i].clone())
+    }
+    out
+}
+
+/// A slice rendered back from its parts, for the literal tail fish leaves after
+/// the first slice (`$v[1][2]` is `a[2]`).
+pub fn slice_text(s: lang.Slice) -> str {
+    let out: str = "["
+    let from: Option<lang.Word> = s.from.clone()
+    if from is .Some(w) {
+        out.push(word_text(w))
+    }
+    if s.range {
+        out.push("..")
+        let to: Option<lang.Word> = s.to.clone()
+        if to is .Some(w) {
+            out.push(word_text(w))
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn part_text(mut out: str, part: lang.Part) {
+    match part {
+        .Text { text, .. } => out.push(text),
+        .Var { name, depth, slices, .. } => {
+            let d: u64 = 0u64
+            while d < depth {
+                out.push("$")
+                d += 1u64
+            }
+            out.push(name)
+            for k in 0..slices.len() {
+                out.push(slice_text(slices[k].clone()))
+            }
+        }
+        .Cmd { slices, .. } => {
+            out.push("(")
+            out.push(")")
+            for k in 0..slices.len() {
+                out.push(slice_text(slices[k].clone()))
+            }
+        }
+        .Brace { items } => {
+            out.push("{")
+            for k in 0..items.len() {
+                if k > 0u64 {
+                    out.push(",")
+                }
+                out.push(word_text(items[k].clone()))
+            }
+            out.push("}")
+        }
+        .Star => out.push("*"),
+        .StarStar => out.push("**"),
+        .Question => out.push("?"),
+        .Home { user } => {
+            out.push("~")
+            out.push(user)
+        }
+    }
+}
+
+/// Expand a word and glob it. Used for whole words and for brace items.
+priv fn word_strings<L: Lookup>(lookup: L, w: lang.Word, in_brace: bool, miss: GlobMiss) -> Vec<str> fails { ExpandError } {
+    let items: Vec<Item> = expand_sequence(lookup, w.parts.clone(), in_brace)?
+    let out: Vec<str> = []
+    let globbed: bool = false
+    for i in 0..items.len() {
+        let it: Item = items[i].clone()
+        if it.glob {
+            globbed = true
+            let hits: Vec<str> = glob_path(lookup, it.text)
+            for k in 0..hits.len() {
+                out.push(hits[k].clone())
+            }
+        } else {
+            out.push(it.text)
+        }
+    }
+    if out.len() == 0u64 && globbed && miss == .Report {
+        fail ExpandError { message: "No matches for wildcard '${word_text(w)}'. See `help wildcards-globbing`." }
+    }
+    out
+}
+
+/// Expand every part to a list, then join them as a right-outer cartesian product.
+priv fn expand_sequence<L: Lookup>(lookup: L, parts: Vec<lang.Part>, in_brace: bool) -> Vec<Item> fails { ExpandError } {
+    let acc: Vec<Item> = [Item { text: "", glob: false }]
+    let i: u64 = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let left: Vec<Item> = part_items(lookup, parts, i, in_brace)?
+        let next: Vec<Item> = []
+        for a in 0..acc.len() {
+            for l in 0..left.len() {
+                next.push(Item {
+                    text: "${left[l].text}${acc[a].text}",
+                    glob: left[l].glob || acc[a].glob,
+                })
+            }
+        }
+        acc = next
+    }
+    acc
+}
+
+priv fn part_items<L: Lookup>(lookup: L, parts: Vec<lang.Part>, idx: u64, in_brace: bool) -> Vec<Item> fails { ExpandError } {
+    let part: lang.Part = parts[idx].clone()
+    match part {
+        .Text { text, .. } => [Item { text: text, glob: false }],
+        .Star => [Item { text: "*", glob: true }],
+        .StarStar => [Item { text: "**", glob: true }],
+        .Question => [Item { text: "?", glob: true }],
+        .Home { user } => {
+            let expands: bool = !in_brace && tilde_expands(parts, idx, user)
+            let found: Option<str> = if expands { Lookup.home(lookup, user.clone()) } else { .None }
+            match found {
+                .Some(home) => [Item { text: home, glob: false }],
+                .None => [Item { text: "~${user}", glob: false }],
+            }
+        }
+        .Var { name, depth, slices, quoted } => {
+            let base: Vec<str> = Lookup.var(lookup, name)
+            let values: Vec<str> = if depth > 1u64 {
+                let named: Vec<str> = []
+                for k in 0..base.len() {
+                    let more: Vec<str> = Lookup.var(lookup, base[k].clone())
+                    for m in 0..more.len() {
+                        named.push(more[m].clone())
+                    }
+                }
+                named
+            } else {
+                base
+            }
+            let sliced: Vec<str> = apply_slices(lookup, move values, slices)?
+            if quoted {
+                [Item { text: std.text.join(sliced, " "), glob: false }]
+            } else {
+                let out: Vec<Item> = []
+                for k in 0..sliced.len() {
+                    out.push(Item { text: sliced[k].clone(), glob: false })
+                }
+                out
+            }
+        }
+        .Cmd { body, slices, quoted } => {
+            let raw: str = Lookup.output(lookup, body)
+            let lines: Vec<str> = lines_of(raw, quoted)
+            let sliced: Vec<str> = apply_slices(lookup, move lines, slices)?
+            if quoted {
+                [Item { text: std.text.join(sliced, "\n"), glob: false }]
+            } else {
+                let out: Vec<Item> = []
+                for k in 0..sliced.len() {
+                    out.push(Item { text: sliced[k].clone(), glob: false })
+                }
+                out
+            }
+        }
+        .Brace { items } => {
+            let out: Vec<Item> = []
+            for k in 0..items.len() {
+                let sub: Vec<Item> = expand_sequence(lookup, items[k].parts.clone(), true)?
+                for m in 0..sub.len() {
+                    out.push(sub[m].clone())
+                }
+            }
+            out
+        }
+    }
+}
+
+/// fish's tilde rule: a `~` with a user expands whenever the user exists; a bare
+/// `~` expands only at the end of a word or before an unquoted literal `/` path.
+/// `~$v` stays `~1` and `~{a,b}` stays `~a`, as fish does.
+priv fn tilde_expands(parts: Vec<lang.Part>, idx: u64, user: str) -> bool {
+    if user.len() > 0u64 {
+        return true
+    }
+    if idx + 1u64 >= parts.len() {
+        return true
+    }
+    match parts[idx + 1u64].clone() {
+        .Text { text, quoted } => !quoted && text.starts_with("/"),
+        _ => false,
+    }
+}
+
+/// Split captured command output the way fish does: unquoted drops exactly one
+/// trailing newline and splits the rest into lines; quoted keeps the newlines
+/// and trims every trailing one.
+priv fn lines_of(raw: str, quoted: bool) -> Vec<str> {
+    let lines: Vec<str> = raw.split("\n")
+    if !quoted {
+        if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() {
+            return lines.slice(0u64, lines.len() - 1u64)
+        }
+        return lines
+    }
+    let keep: u64 = lines.len()
+    while keep > 0u64 && lines[keep - 1u64].is_empty() {
+        keep -= 1u64
+    }
+    lines.slice(0u64, keep)
+}
+
+/// Apply fish slices. Only the first slice selects; later brackets are literal
+/// text appended to each result, which is what fish shows for `$v[1][2]`.
+priv fn apply_slices<L: Lookup>(lookup: L, move values: Vec<str>, slices: Vec<lang.Slice>) -> Vec<str> fails { ExpandError } {
+    if slices.len() == 0u64 {
+        return values
+    }
+    let first: Vec<str> = slice_values(lookup, values, slices[0].clone())?
+    if slices.len() == 1u64 {
+        return first
+    }
+    let tail: str = ""
+    for k in 1..slices.len() {
+        tail.push(slice_text(slices[k].clone()))
+    }
+    let out: Vec<str> = []
+    for k in 0..first.len() {
+        out.push("${first[k]}${tail}")
+    }
+    out
+}
+
+priv fn slice_values<L: Lookup>(lookup: L, values: Vec<str>, s: lang.Slice) -> Vec<str> fails { ExpandError } {
+    let n: u64 = values.len()
+    if !s.range {
+        let from: Option<lang.Word> = s.from.clone()
+        let .Some(f) = from else { return [] }
+        let v: i64 = index_value(lookup, f)?
+        if v == 0i64 {
+            fail ExpandError { message: "array indices start at 1, not 0." }
+        }
+        let at: Option<u64> = start_pos(v, n)
+        let .Some(k) = at else { return [] }
+        return [values[k].clone()]
+    }
+    let lo: i64 = match s.from.clone() {
+        .Some(f) => index_value(lookup, f)?,
+        .None => 1i64,
+    }
+    let hi: i64 = match s.to.clone() {
+        .Some(t) => index_value(lookup, t)?,
+        .None => -1i64,
+    }
+    if lo == 0i64 || hi == 0i64 {
+        fail ExpandError { message: "array indices start at 1, not 0." }
+    }
+    let a: Option<u64> = start_pos(lo, n)
+    let b: Option<u64> = end_pos(hi, n)
+    let .Some(from) = a else { return [] }
+    let .Some(to) = b else { return [] }
+    let out: Vec<str> = []
+    if from <= to {
+        for k in from..=to {
+            out.push(values[k].clone())
+        }
+        return out
+    }
+    let k: i64 = from.to_i64()
+    let stop: i64 = to.to_i64()
+    while k >= stop {
+        out.push(values[k.to_u64()].clone())
+        k -= 1i64
+    }
+    out
+}
+
+/// A 1-based start index to a 0-based position; an index before the list is empty.
+priv fn start_pos(v: i64, n: u64) -> Option<u64> {
+    if v > 0i64 {
+        let p: u64 = (v - 1i64).to_u64()
+        if p < n {
+            return .Some(p)
+        }
+        return .None
+    }
+    if v < 0i64 {
+        let q: i64 = n.to_i64() + v
+        if q >= 0i64 {
+            return .Some(q.to_u64())
+        }
+        return .None
+    }
+    .None
+}
+
+/// A 1-based end index to a 0-based position; past the end clamps to the last.
+priv fn end_pos(v: i64, n: u64) -> Option<u64> {
+    if v > 0i64 {
+        let p: u64 = (v - 1i64).to_u64()
+        if p >= n {
+            if n == 0u64 {
+                return .None
+            }
+            return .Some(n - 1u64)
+        }
+        return .Some(p)
+    }
+    if v < 0i64 {
+        let q: i64 = n.to_i64() + v
+        if q >= 0i64 {
+            return .Some(q.to_u64())
+        }
+        return .None
+    }
+    .None
+}
+
+/// An index expression is expanded (it may be a variable or command substitution)
+/// and must be one integer. fish's error text is kept.
+priv fn index_value<L: Lookup>(lookup: L, w: lang.Word) -> i64 fails { ExpandError } {
+    let vals: Vec<str> = word(lookup, w, GlobMiss.Ignore)?
+    if vals.len() != 1u64 {
+        fail ExpandError { message: "Invalid index value" }
+    }
+    let s: str = vals[0].clone()
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => fail ExpandError { message: "Invalid index value" },
+    }
+}
+
+// Globbing, pure over `Lookup.list`.
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// Case-insensitive order first, then exact bytes so `A` precedes `a`.
+priv fn name_order(a: str, b: str) -> std.Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = lower_byte(a.byte(i))
+        let cb: u8 = lower_byte(b.byte(i))
+        if ca < cb {
+            return std.Ordering.Less
+        }
+        if ca > cb {
+            return std.Ordering.Greater
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        return std.Ordering.Less
+    }
+    if a.len() > b.len() {
+        return std.Ordering.Greater
+    }
+    let j: u64 = 0u64
+    while j < a.len() {
+        if a.byte(j) < b.byte(j) {
+            return std.Ordering.Less
+        }
+        if a.byte(j) > b.byte(j) {
+            return std.Ordering.Greater
+        }
+        j += 1u64
+    }
+    std.Ordering.Equal
+}
+
+priv fn sorted_entries(entries: Vec<Entry>) -> Vec<Entry> {
+    let order: Vec<u64> = []
+    for i in 0..entries.len() {
+        order.push(i)
+    }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => name_order(entries[a].name, entries[b].name) })
+    let out: Vec<Entry> = []
+    for k in 0..order.len() {
+        out.push(entries[order[k]].clone())
+    }
+    out
+}
+
+/// The directory a walk prefix names: `""` is the current directory, and `"./"`
+/// normalizes to `""` so listings key on the plain path.
+priv fn dir_of(prefix: str) -> str {
+    if prefix.len() == 0u64 || prefix == "/" {
+        return prefix.clone()
+    }
+    let d: str = if prefix.ends_with("/") {
+        prefix[0u64..prefix.len() - 1u64].clone()
+    } else {
+        prefix.clone()
+    }
+    if d == "." {
+        return ""
+    }
+    d
+}
+
+priv fn listing<L: Lookup>(lookup: L, prefix: str) -> Vec<Entry> {
+    match Lookup.list(lookup, dir_of(prefix)) {
+        .Some(entries) => sorted_entries(entries),
+        .None => [],
+    }
+}
+
+priv fn units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+/// `*` matches any run inside one path component, `**` here behaves like `*`
+/// (fish only gives `**` its recursive meaning as a whole component), and `?`
+/// matches one character. Hidden names need a literal leading dot in the pattern.
+priv fn seg_matches(pat: str, name: str) -> bool {
+    if name.starts_with(".") && !pat.starts_with(".") {
+        return false
+    }
+    wild(units(pat), units(name), 0u64, 0u64)
+}
+
+priv fn wild(pat: Vec<u32>, name: Vec<u32>, pi: u64, ni: u64) -> bool {
+    let i: u64 = pi
+    let j: u64 = ni
+    while i < pat.len() {
+        let c: u32 = pat[i]
+        if c == '*' {
+            while i < pat.len() && pat[i] == '*' {
+                i += 1u64
+            }
+            if i >= pat.len() {
+                return true
+            }
+            let k: u64 = j
+            loop {
+                if wild(pat, name, i, k) {
+                    return true
+                }
+                if k >= name.len() {
+                    return false
+                }
+                k += 1u64
+            }
+        }
+        if c == '?' {
+            if j >= name.len() {
+                return false
+            }
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        if j >= name.len() || name[j] != c {
+            return false
+        }
+        i += 1u64
+        j += 1u64
+    }
+    j == name.len()
+}
+
+priv fn has_wild(s: str) -> bool {
+    s.contains("*") || s.contains("?")
+}
+
+/// Expand a glob pattern into matching paths, sorted depth-first.
+pub fn glob_path<L: Lookup>(lookup: L, pattern: str) -> Vec<str> {
+    let dir_only: bool = pattern.ends_with("/")
+    let end: u64 = pattern.len()
+    let cut: u64 = end
+    while cut > 0u64 && pattern.byte(cut - 1u64) == '/' {
+        cut -= 1u64
+    }
+    let p: str = pattern[0u64..cut].clone()
+    glob_walk(lookup, p, dir_only)
+}
+
+/// Split the pattern into path components and walk them against `Lookup`.
+priv fn glob_walk<L: Lookup>(lookup: L, p: str, dir_only: bool) -> Vec<str> {
+    if p.len() == 0u64 {
+        return []
+    }
+    let absolute: bool = p.starts_with("/")
+    let parts: Vec<str> = p.split("/")
+    let segs: Vec<str> = []
+    for k in 0..parts.len() {
+        if parts[k].len() > 0u64 {
+            segs.push(parts[k].clone())
+        }
+    }
+    if segs.len() == 0u64 {
+        return []
+    }
+    let start: str = if absolute { "/" } else { "" }
+    walk(lookup, start, segs, 0u64, dir_only)
+}
+
+/// `**` matches zero or more directories. Entries are visited in sorted order and
+/// each directory is consumed before the same entry may satisfy the next
+/// component, which reproduces fish's depth-first order.
+priv fn starstar<L: Lookup>(lookup: L, prefix: str, segs: Vec<str>, i: u64, dir_only: bool) -> Vec<str> {
+    let entries: Vec<Entry> = listing(lookup, prefix)
+    let rest: u64 = i + 1u64
+    let last: bool = rest >= segs.len()
+    let out: Vec<str> = []
+    for k in 0..entries.len() {
+        let e: Entry = entries[k].clone()
+        if e.name.starts_with(".") {
+            continue
+        }
+        let np: str = "${prefix}${e.name}"
+        if last {
+            if dir_only {
+                if e.dir {
+                    out.push("${np}/")
+                    out.append_move(starstar(lookup, "${np}/", segs, i, true))
+                }
+            } else {
+                out.push(np.clone())
+                if e.dir {
+                    out.append_move(starstar(lookup, "${np}/", segs, i, false))
+                }
+            }
+            continue
+        }
+        if e.dir {
+            out.append_move(starstar(lookup, "${np}/", segs, i, dir_only))
+        }
+        if !last && seg_matches(segs[rest], e.name) {
+            if rest + 1u64 >= segs.len() {
+                if dir_only {
+                    if e.dir {
+                        out.push("${np}/")
+                    }
+                } else {
+                    out.push(np.clone())
+                }
+            } else if e.dir {
+                out.append_move(walk(lookup, "${np}/", segs, rest + 1u64, dir_only))
+            }
+        }
+    }
+    out
+}
+
+priv fn walk<L: Lookup>(lookup: L, prefix: str, segs: Vec<str>, i: u64, dir_only: bool) -> Vec<str> {
+    let seg: str = segs[i].clone()
+    if seg == "**" {
+        return starstar(lookup, prefix, segs, i, dir_only)
+    }
+    let last: bool = i + 1u64 >= segs.len()
+    let out: Vec<str> = []
+    if seg == "." || seg == ".." {
+        let np: str = "${prefix}${seg}"
+        if last {
+            if dir_only {
+                out.push("${np}/")
+            } else {
+                out.push(np)
+            }
+        } else {
+            out.append_move(walk(lookup, "${np}/", segs, i + 1u64, dir_only))
+        }
+        return out
+    }
+    let entries: Vec<Entry> = listing(lookup, prefix)
+    for k in 0..entries.len() {
+        let e: Entry = entries[k].clone()
+        if !seg_matches(seg, e.name) {
+            continue
+        }
+        let np: str = "${prefix}${e.name}"
+        if last {
+            if dir_only {
+                if e.dir {
+                    out.push("${np}/")
+                }
+            } else {
+                out.push(np)
+            }
+        } else if e.dir {
+            out.append_move(walk(lookup, "${np}/", segs, i + 1u64, dir_only))
+        }
+    }
+    out
+}
