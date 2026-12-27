@@ -1,0 +1,6 @@
+{
+  "name": "basic",
+  "setup": "",
+  "keys": "echo hello\r",
+  "mask": []
+}
