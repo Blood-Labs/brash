@@ -224,6 +224,38 @@ priv fn parse_set_flags(argv: Vec<str>, mut flags: SetFlags, io: shell.Io) -> u6
         if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
             return i
         }
+        if arg.starts_with("--") {
+            if arg == "--local" {
+                flags.local = true
+            } else if arg == "--function" {
+                flags.function_scope = true
+            } else if arg == "--global" {
+                flags.global = true
+            } else if arg == "--universal" {
+                flags.universal = true
+            } else if arg == "--export" {
+                flags.export = .Some(true)
+            } else if arg == "--unexport" {
+                flags.export = .Some(false)
+            } else if arg == "--erase" {
+                flags.erase = true
+            } else if arg == "--query" {
+                flags.query = true
+            } else if arg == "--append" {
+                flags.append = true
+            } else if arg == "--prepend" {
+                flags.prepend = true
+            } else if arg == "--show" {
+                flags.show = true
+            } else if arg == "--path" || arg == "--unpath" {
+                ()
+            } else {
+                shell.eval.write_stream(io.stderr, "set: ${arg}: unknown option\n")
+                return 0u64
+            }
+            i += 1u64
+            continue
+        }
         for k in 1..arg.len() {
             match arg.byte(k) {
                 'l' => flags.local = true,

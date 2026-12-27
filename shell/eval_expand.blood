@@ -269,6 +269,9 @@ priv fn depth_of(w: lang.Word, prefix: str) -> u64 {
     let text: str = lang.expand.word_text(w)
     let total: u64 = count_byte(text, 47u8)
     let base: u64 = count_byte(prefix, 47u8)
+    if base >= total {
+        return 1u64
+    }
     let depth: u64 = total - base + 1u64
     if depth > 8u64 {
         depth = 8u64

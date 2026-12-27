@@ -1,0 +1,193 @@
+/// Tests for `shell.config`: the fish universal-variable format and startup
+/// loading. Files live in a temporary directory under an empty `Env.Test`
+/// layer, so the real home and fish directories are never touched.
+namespace shell.config_tests
+
+priv fn io() -> shell.Io {
+    shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+}
+
+priv fn universal(name: str, values: Vec<str>, exported: bool, path: bool) -> shell.config.Universal {
+    shell.config.Universal { name: name.clone(), values: values.clone(), exported, path }
+}
+
+// ---------------------------------------------------------------------------
+// Universal variable format
+
+test "parse_universal reads flags, lists and the empty sentinel" {
+    let text: str = "# comment\nSETUVAR --export BRASH_T_EDITOR:vim\nSETUVAR --path BRASH_T_PATH:/a\\x1e/b\nSETUVAR BRASH_T_EMPTY:\\x1d\nSETUVAR BRASH_T_SPACED:a\\x20b\nSETUVAR BRASH_T_QUOTE:a\\x5cb\nnot a universal line\n"
+    let entries: Vec<shell.config.Universal> = shell.config.parse_universal(text)
+    assert entries.len() == 5u64
+
+    assert entries[0].name == "BRASH_T_EDITOR"
+    assert entries[0].values.len() == 1u64 && entries[0].values[0] == "vim"
+    assert entries[0].exported && !entries[0].path
+
+    assert entries[1].name == "BRASH_T_PATH"
+    assert entries[1].values.len() == 2u64
+    assert entries[1].values[0] == "/a" && entries[1].values[1] == "/b"
+    assert entries[1].path
+
+    assert entries[2].name == "BRASH_T_EMPTY"
+    assert entries[2].values.is_empty()
+
+    assert entries[3].values.len() == 1u64 && entries[3].values[0] == "a b"
+    assert entries[4].values.len() == 1u64 && entries[4].values[0] == "a\\b"
+}
+
+test "encode_universal round trips through parse_universal" {
+    let source: Vec<shell.config.Universal> = [
+        universal("BRASH_T_A", ["one"], true, false),
+        universal("BRASH_T_B", ["a b", "c:d", "/x/y"], false, false),
+        universal("BRASH_T_PATH", ["/p1", "/p2"], true, true),
+        universal("BRASH_T_NONE", [], false, false),
+    ]
+    let encoded: str = shell.config.encode_universal(source)
+    let decoded: Vec<shell.config.Universal> = shell.config.parse_universal(encoded)
+
+    assert decoded.len() == 4u64
+    assert decoded[0].name == "BRASH_T_A" && decoded[0].exported
+    assert decoded[1].name == "BRASH_T_B" && decoded[1].values.len() == 3u64
+    assert decoded[1].values[0] == "a b" && decoded[1].values[1] == "c:d" && decoded[1].values[2] == "/x/y"
+    assert decoded[2].name == "BRASH_T_PATH" && decoded[2].path && decoded[2].values.len() == 2u64
+    assert decoded[3].name == "BRASH_T_NONE" && decoded[3].values.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Loading universals
+
+test "load_universal reads fish first and lets brash's store override" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Env.Test, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-config-univ")?
+        let root: str = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let config: str = "${root}/config"
+        let data: str = "${root}/data"
+        try { std.sys.Fs.make_dir_all("${config}/fish")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.make_dir_all("${data}/brash")? } catch { std.sys.IoError { .. } => () }
+
+        std.sys.write_text("${config}/fish/fish_variables", "SETUVAR --export BRASH_T_A:one\nSETUVAR BRASH_T_B:\\x1d\nSETUVAR --export --path BRASH_T_PATH:/x\\x1e/y\n")?
+        std.sys.write_text("${data}/brash/universal", "SETUVAR --export BRASH_T_A:two\n")?
+
+        std.sys.Env.Test.set("HOME", root.clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", config.clone())
+        std.sys.Env.Test.set("XDG_DATA_HOME", data.clone())
+
+        let sh: shell.Shell = shell.Shell.new()
+        let _ = shell.config.load_universal(mut sh, io())
+
+        assert shell.Shell.get(sh, "BRASH_T_A") == ["two"]
+        assert sh.exported.contains("BRASH_T_A".clone())
+        assert sh.vars.contains("BRASH_T_B".clone())
+        assert shell.Shell.get(sh, "BRASH_T_B").is_empty()
+        assert !sh.exported.contains("BRASH_T_B".clone())
+        assert shell.Shell.get(sh, "BRASH_T_PATH") == ["/x", "/y"]
+        assert sh.universal.contains("BRASH_T_A".clone())
+
+    }
+}
+
+test "save_universal writes only universal variables and keeps export flags" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Env.Test, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-config-save")?
+        let root: str = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let data: str = "${root}/data"
+        try { std.sys.Fs.make_dir_all("${data}/brash")? } catch { std.sys.IoError { .. } => () }
+        std.sys.Env.Test.set("HOME", root.clone())
+        std.sys.Env.Test.set("XDG_DATA_HOME", data.clone())
+
+        let sh: shell.Shell = shell.Shell.new()
+        shell.Shell.set(mut sh, "BRASH_T_U", ["one", "two"], .Some(.Universal), .Some(true))
+        shell.Shell.set(mut sh, "BRASH_T_G", ["global"], .Some(.Global), .None)
+        assert shell.config.save_universal(sh) == 0i32
+
+        let text: str = std.sys.Fs.read_text("${data}/brash/universal")?
+        let entries: Vec<shell.config.Universal> = shell.config.parse_universal(text)
+        assert entries.len() == 1u64
+        assert entries[0].name == "BRASH_T_U"
+        assert entries[0].exported
+        assert entries[0].values == ["one", "two"]
+
+    }
+}
+
+test "set -U through run_builtin persists to brash's store" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Env.Test, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-config-hook")?
+        let root: str = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let data: str = "${root}/data"
+        try { std.sys.Fs.make_dir_all("${data}/brash")? } catch { std.sys.IoError { .. } => () }
+        std.sys.Env.Test.set("HOME", root.clone())
+        std.sys.Env.Test.set("XDG_DATA_HOME", data.clone())
+
+        let sh: shell.Shell = shell.Shell.new()
+        let argv: Vec<str> = ["set", "--universal", "--export", "BRASH_T_HOOK", "value"]
+        let code: Option<i32> = shell.run_builtin(mut sh, argv, io())
+        assert code is .Some(0i32)
+        assert sh.exported.contains("BRASH_T_HOOK".clone())
+
+        let text: str = std.sys.Fs.read_text("${data}/brash/universal")?
+        let entries: Vec<shell.config.Universal> = shell.config.parse_universal(text)
+        assert entries.len() == 1u64
+        assert entries[0].name == "BRASH_T_HOOK"
+        assert entries[0].values == ["value"]
+        assert entries[0].exported
+
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup files
+
+test "load prefers config.brash over the fish files" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Env.Test, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-config-custom")?
+        let root: str = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let config: str = "${root}/config"
+        try { std.sys.Fs.make_dir_all("${config}/brash")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.make_dir_all("${config}/fish/conf.d")? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${config}/brash/config.brash", "set -g BRASH_T_SOURCE custom\nset --export --global BRASH_T_EXPORTED yes\nif status --is-interactive\nset -g BRASH_T_INTERACTIVE yes\nend\n")?
+        std.sys.write_text("${config}/fish/conf.d/10-a.fish", "set -g BRASH_T_SOURCE fish\n")?
+        std.sys.write_text("${config}/fish/config.fish", "set -g BRASH_T_SOURCE fish-config\n")?
+        std.sys.Env.Test.set("HOME", root.clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", config.clone())
+
+        let sh: shell.Shell = shell.Shell.new()
+        let _ = shell.config.load(mut sh, io())
+        assert shell.Shell.get(sh, "BRASH_T_SOURCE") == ["custom"]
+        assert sh.exported.contains("BRASH_T_EXPORTED".clone())
+        assert shell.Shell.get(sh, "BRASH_T_EXPORTED") == ["yes"]
+        assert shell.Shell.get(sh, "BRASH_T_INTERACTIVE").is_empty()
+
+    }
+}
+
+test "load sources conf.d in name order then config.fish" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Env.Test, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-config-fishload")?
+        let root: str = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let config: str = "${root}/config"
+        try { std.sys.Fs.make_dir_all("${config}/fish/conf.d")? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${config}/fish/conf.d/20-b.fish", "set -g BRASH_T_ORDER b\nabbr --add --position anywhere brash_t_multi one two\n")?
+        std.sys.write_text("${config}/fish/conf.d/10-a.fish", "set -g BRASH_T_FIRST a\nabbr brash_t_legacy 'git checkout'\n")?
+        std.sys.write_text("${config}/fish/conf.d/ignored.txt", "set -g BRASH_T_TEXT nope\n")?
+        std.sys.write_text("${config}/fish/config.fish", "set -g BRASH_T_ORDER c\nset -g BRASH_T_DIR ${config}/stuff\nfor brash_t_file in $$BRASH_T_DIR/*.txt\nend\nfunction brash_t_config_fn\necho loaded\nend\n")?
+        std.sys.Env.Test.set("HOME", root.clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", config.clone())
+
+        let sh: shell.Shell = shell.Shell.new()
+        let _ = shell.config.load(mut sh, io())
+        assert shell.Shell.get(sh, "BRASH_T_FIRST") == ["a"]
+        assert shell.Shell.get(sh, "BRASH_T_ORDER") == ["c"]
+        assert shell.Shell.get(sh, "BRASH_T_TEXT").is_empty()
+        assert sh.functions.contains("brash_t_config_fn".clone())
+        assert sh.abbrs.len() == 2u64
+        assert sh.abbrs[0].0 == "brash_t_legacy" && sh.abbrs[0].1 == "git checkout"
+        assert sh.abbrs[1].0 == "brash_t_multi" && sh.abbrs[1].1 == "one two"
+
+    }
+}

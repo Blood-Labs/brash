@@ -1,0 +1,394 @@
+/// Startup configuration: universal variables and the user's fish files.
+///
+/// Order follows fish: universal variables first, then
+/// `~/.config/brash/config.brash` when it exists, otherwise
+/// `~/.config/fish/conf.d/*.fish` in name order and `config.fish`.
+/// Universal variables are read from `~/.config/fish/fish_variables` and from
+/// brash's own `~/.local/share/brash/universal`; every `set -U` change is
+/// persisted to the latter. XDG overrides are honoured the way fish does.
+///
+/// The loader never writes to fish's directories. `scripts/check-config` runs
+/// fish inside bwrap so its own universal writes stay off the real files.
+namespace shell.config
+
+// ---------------------------------------------------------------------------
+// Paths
+
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(dir) => if dir.is_empty() { home_config() } else { .Some(dir) },
+        .None => home_config(),
+    }
+}
+
+/// `$XDG_DATA_HOME`, else `~/.local/share`.
+pub fn data_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(dir) => if dir.is_empty() { home_data() } else { .Some(dir) },
+        .None => home_data(),
+    }
+}
+
+priv fn home_config() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.is_empty() { .None } else { .Some("${home}/.config") },
+        .None => .None,
+    }
+}
+
+priv fn home_data() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.is_empty() { .None } else { .Some("${home}/.local/share") },
+        .None => .None,
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let found: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Universal variable format
+
+/// One universal variable entry as fish stores it.
+pub struct Universal {
+    pub name: str,
+    pub values: Vec<str>,
+    pub exported: bool,
+    pub path: bool,
+}
+
+/// Parse a fish `fish_variables` file. Unknown lines are ignored.
+pub fn parse_universal(text: str) -> Vec<Universal> {
+    let out: Vec<Universal> = []
+    for line in text.split("\n") {
+        let body: str = line.trim()
+        if body.is_empty() || body.starts_with("#") {
+            continue
+        }
+        let prefix: str = "SETUVAR "
+        if !body.starts_with(prefix.clone()) {
+            continue
+        }
+        let rest: str = body[prefix.len()..body.len()].clone()
+        let (exported, path, tail) = take_flags(rest)
+        let colon: Option<u64> = first_byte(tail.clone(), 58u8)
+        let .Some(at) = colon else { continue }
+        let name: str = tail[0u64..at].clone()
+        if name.is_empty() {
+            continue
+        }
+        let raw: str = tail[at + 1u64..tail.len()].clone()
+        let values: Vec<str> = decode_value(raw)
+        out.push(Universal { name, values, exported, path })
+    }
+    out
+}
+
+/// Encode entries in fish's format: `--export`/`--path` flags, `:` before the
+/// value, `\x1e` between elements and `\x1d` for an empty list.
+pub fn encode_universal(entries: Vec<Universal>) -> str {
+    let out: str = "# This file contains fish universal variable definitions.\n# VERSION: 3.0\n"
+    for entry in entries {
+        let flags: str = if entry.exported { "--export " } else { "" }
+        let path: str = if entry.path { "--path " } else { "" }
+        out.push("SETUVAR ${flags}${path}${entry.name}:")
+        if entry.values.is_empty() {
+            out.push("\\x1d")
+        } else {
+            for i in 0..entry.values.len() {
+                if i > 0u64 {
+                    out.push("\\x1e")
+                }
+                out.push(encode_value(entry.values[i].clone()))
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn take_flags(text: str) -> (bool, bool, str) {
+    let exported: bool = false
+    let path: bool = false
+    let rest: str = text.clone()
+    loop {
+        let trimmed: str = skip_spaces(rest.clone())
+        if !trimmed.starts_with("--") {
+            return (exported, path, trimmed)
+        }
+        let cut: Option<u64> = first_space(trimmed.clone())
+        let .Some(at) = cut else { return (exported, path, "".clone()) }
+        let flag: str = trimmed[0u64..at].clone()
+        if flag == "--export" {
+            exported = true
+        } else if flag == "--path" {
+            path = true
+        }
+        rest = trimmed[at..trimmed.len()].clone()
+    }
+}
+
+priv fn skip_spaces(text: str) -> str {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b != 32u8 && b != 9u8 {
+            break
+        }
+        i += 1u64
+    }
+    text[i..text.len()].clone()
+}
+
+priv fn first_space(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn first_byte(text: str, needle: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Split on the literal `\x1e` sequence; `\x1d` alone is an empty list.
+priv fn decode_value(raw: str) -> Vec<str> {
+    if raw == "\\x1d" {
+        return []
+    }
+    let parts: Vec<str> = raw.split("\\x1e")
+    let out: Vec<str> = []
+    for part in parts {
+        out.push(unescape(part.clone()))
+    }
+    out
+}
+
+priv fn unescape(text: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 92u8 && i + 3u64 < text.len() && text.byte(i + 1u64) == 120u8 {
+            let hi: Option<u32> = hex_digit(text.byte(i + 2u64))
+            let lo: Option<u32> = hex_digit(text.byte(i + 3u64))
+            let value: Option<u32> = match hi {
+                .Some(h) => match lo {
+                    .Some(l) => .Some(h * 16u32 + l),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            if value is .Some(code) {
+                buf.push_byte(code.to_u8())
+                i += 4u64
+                continue
+            }
+        }
+        buf.push_byte(text.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u32())
+    }
+    .None
+}
+
+priv fn encode_value(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if safe_byte(b) {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else {
+            out.push("\\x")
+            out.push(hex_pair(b))
+        }
+    }
+    out
+}
+
+priv fn safe_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 {
+        return true
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return true
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return true
+    }
+    match b {
+        '/' => true,
+        '-' => true,
+        '_' => true,
+        '.' => true,
+        _ => false,
+    }
+}
+
+priv fn hex_pair(b: u8) -> str {
+    let out: str = ""
+    std.text.push_scalar(mut out, hex_char(b >> 4))
+    std.text.push_scalar(mut out, hex_char(b & 15u8))
+    out
+}
+
+priv fn hex_char(nibble: u8) -> u32 {
+    if nibble < 10u8 {
+        return (48u8 + nibble).to_u32()
+    }
+    (87u8 + nibble).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+/// Startup entry: import the environment, universal variables, then the user's
+/// startup files. A missing directory is not an error.
+pub fn load(mut sh: shell.Shell, io: shell.Io) -> i32 needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let empty: lang.Block = lang.Block { jobs: [] }
+    let _ = shell.eval(mut sh, empty, io)
+    let _ = load_universal(mut sh, io)
+    match config_dir() {
+        .Some(root) => {
+            let custom: str = "${root}/brash/config.brash"
+            if exists(custom.clone()) {
+                return source_file(mut sh, custom, io)
+            }
+            let fish: str = "${root}/fish"
+            let _ = source_conf_d(mut sh, "${fish}/conf.d", io)
+            let config: str = "${fish}/config.fish"
+            if exists(config.clone()) {
+                let status: i32 = source_file(mut sh, config, io)
+                return status
+            }
+            0i32
+        }
+        .None => 0i32,
+    }
+}
+
+/// Read fish's universal variables, then brash's own store over the top.
+pub fn load_universal(mut sh: shell.Shell, io: shell.Io) -> i32 needs { std.sys.Fs, std.sys.Env } {
+    let _ = io
+    match config_dir() {
+        .Some(root) => {
+            let _ = load_store(mut sh, "${root}/fish/fish_variables")
+        }
+        .None => (),
+    }
+    match data_dir() {
+        .Some(root) => {
+            let _ = load_store(mut sh, "${root}/brash/universal")
+        }
+        .None => (),
+    }
+    0i32
+}
+
+priv fn load_store(mut sh: shell.Shell, path: str) -> i32 needs { std.sys.Fs, std.sys.Env } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return 0i32,
+        std.Malformed { .. } => return 0i32,
+    }
+    let entries: Vec<Universal> = parse_universal(text)
+    for entry in entries {
+        shell.Shell.set(mut sh, entry.name.clone(), entry.values.clone(), .Some(.Universal), .Some(entry.exported))
+    }
+    0i32
+}
+
+/// Write every universal variable the shell knows to brash's own store.
+pub fn save_universal(sh: shell.Shell) -> i32 needs { std.sys.Fs, std.sys.Env } {
+    let names: Vec<str> = []
+    for name in sh.universal.items_view() {
+        if sh.vars.contains(name.clone()) {
+            names.push(name.clone())
+        }
+    }
+    names.sort()
+    let entries: Vec<Universal> = []
+    for name in names {
+        let values: Vec<str> = shell.Shell.get(sh, name.clone())
+        let exported: bool = sh.exported.contains(name.clone())
+        let looks_like_path: bool = name == "PATH" || name.ends_with("PATH")
+        entries.push(Universal { name: name.clone(), values, exported, path: looks_like_path })
+    }
+    match data_dir() {
+        .Some(root) => {
+            let dir: str = "${root}/brash"
+            try {
+                std.sys.Fs.make_dir_all(dir.clone())?
+            } catch {
+                std.sys.IoError { .. } => return 1i32,
+            }
+            try {
+                std.sys.write_text("${dir}/universal", encode_universal(entries))?
+            } catch {
+                std.sys.IoError { .. } => return 1i32,
+            }
+            0i32
+        }
+        .None => 0i32,
+    }
+}
+
+priv fn source_file(mut sh: shell.Shell, path: str, io: shell.Io) -> i32 needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let argv: Vec<str> = ["source".clone(), path.clone()]
+    match shell.run_builtin(mut sh, argv, io) {
+        .Some(status) => status,
+        .None => 1i32,
+    }
+}
+
+priv fn source_conf_d(mut sh: shell.Shell, dir: str, io: shell.Io) -> i32 needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let listed: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let names: Vec<str> = []
+    for entry in listed {
+        if entry.kind is .Dir {
+            continue
+        }
+        let name: str = entry.name.clone()
+        if !name.ends_with(".fish") || name.starts_with(".") {
+            continue
+        }
+        names.push(name)
+    }
+    names.sort()
+    let status: i32 = 0i32
+    for name in names {
+        status = source_file(mut sh, "${dir}/${name}", io)
+    }
+    status
+}

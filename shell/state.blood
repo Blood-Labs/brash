@@ -44,6 +44,9 @@ pub struct Shell {
     pub scopes: Vec<Map<str, Vec<str>>>,
     /// Abbreviations in insertion order: `(name, expansion)`.
     pub abbrs: Vec<(str, str)>,
+    /// Variable names last set in the universal scope; persisted by
+    /// `shell.config.save_universal` after a change.
+    pub universal: Set<str>,
     pub flow: Flow,
     pub flow_status: i32,
 }
@@ -59,6 +62,7 @@ pub fn Shell.new() -> Shell {
         argv: [],
         scopes: [],
         abbrs: [],
+        universal: Set.new(),
         flow: .Normal,
         flow_status: 0i32,
     }
@@ -116,6 +120,9 @@ pub fn Shell.set(mut sh: Shell, name: str, values: Vec<str>, scope: Option<Scope
         sh.scopes[at].insert(name.clone(), values.clone())
     } else {
         sh.vars.insert(name.clone(), values.clone())
+    }
+    if scope is .Some(.Universal) {
+        let _ = sh.universal.insert(name.clone())
     }
     let exported: bool = match export {
         .Some(yes) => yes,

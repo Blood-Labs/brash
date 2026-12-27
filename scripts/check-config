@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""check-config - compare brash's startup loading with fish, counts only.
+
+Both shells load the real user configuration. Fish runs inside bwrap with the
+whole filesystem read-only (plus a writable /tmp), so its universal-variable
+writes never reach `~/.config/fish` or `~/.local/share/fish`. Brash writes only
+its own `~/.local/share/brash/universal`.
+
+The probe emits abbreviation show lines, function names and exported names.
+This script parses those streams in memory and prints only counts and differing
+*names*. It never prints, copies or stores command text, paths, hostnames or
+values, and it never writes to fish's directories.
+
+Usage: scripts/check-config [--brash PATH]
+
+Exit codes: 0 equal abbreviation counts and no unexplained names, 1 a
+difference, 2 usage, missing build or missing bwrap.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBE = "abbr --show; echo @@FUN; functions -n; echo @@EXP; env"
+NAME_OK = re.compile(r"^[A-Za-z0-9_.:+@-]{1,80}$")
+ENV_NAME = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+FUNCTION_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+FISH_AUTOLOAD_MARKERS = ("__fish",)
+EXPLAINED_EXPORTS = {"_"}  # set by the shell that launched the checker
+PRINT_LIMIT = 20
+
+
+def safe_name(name: str) -> str:
+    if NAME_OK.fullmatch(name) and "/" not in name and "\\" not in name:
+        return name
+    return "<redacted>"
+
+
+def build_brash(brash: Path) -> bool:
+    if brash.is_file() and os.access(brash, os.X_OK):
+        return True
+    blood = shutil.which("blood")
+    if blood is None:
+        print("check-config: brash binary missing and blood not on PATH", file=sys.stderr)
+        return False
+    env = dict(os.environ)
+    env.setdefault("BLOOD_TOOLCHAIN", "0.0.22")
+    proc = subprocess.run(
+        [blood, "build", "brash.main", "-o", str(brash)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if proc.returncode != 0:
+        print("check-config: blood build failed", file=sys.stderr)
+        return False
+    return brash.is_file() and os.access(brash, os.X_OK)
+
+
+def run(
+    command: list[str], patch: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["TERM"] = "dumb"
+    env["NO_COLOR"] = "1"
+    if patch:
+        env.update(patch)
+    try:
+        return subprocess.run(
+            command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, 124, "", "")
+
+
+def fish_command() -> list[str]:
+    """Fish with the real config, confined so universal writes cannot land."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise RuntimeError(
+            "bwrap is required so fish cannot write to its real config directory"
+        )
+    return [
+        bwrap,
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/tmp/opencode",
+        "--chdir",
+        str(ROOT),
+        "fish",
+        "-c",
+        PROBE,
+    ]
+
+
+def split_sections(out: str) -> tuple[list[str], list[str], list[str]]:
+    abbr: list[str] = []
+    funcs: list[str] = []
+    exports: list[str] = []
+    section = "abbr"
+    for line in out.splitlines():
+        if line == "@@FUN":
+            section = "func"
+            continue
+        if line == "@@EXP":
+            section = "env"
+            continue
+        if section == "abbr":
+            if line.startswith("abbr "):
+                abbr.append(line)
+        elif section == "func":
+            text = line.strip()
+            if text and FUNCTION_NAME.fullmatch(text):
+                funcs.append(text)
+        else:
+            match = ENV_NAME.match(line)
+            if match:
+                exports.append(match.group(1))
+    return abbr, funcs, exports
+
+
+def abbreviation_names(lines: list[str]) -> list[str]:
+    names: list[str] = []
+    for line in lines:
+        try:
+            tokens = shlex.split(line, posix=True)
+        except ValueError:
+            continue
+        if "--" in tokens:
+            at = tokens.index("--")
+            if at + 1 < len(tokens):
+                names.append(tokens[at + 1])
+    return names
+
+
+def summarize(label: str, fish_names: list[str], brash_names: list[str]) -> tuple[int, int, int]:
+    fish_set = set(fish_names)
+    brash_set = set(brash_names)
+    fish_only = sorted(fish_set - brash_set)
+    brash_only = sorted(brash_set - fish_set)
+    print(f"{label}: fish={len(fish_set)} brash={len(brash_set)}")
+    if fish_only:
+        print(
+            f"  only in fish ({len(fish_only)}): "
+            + ", ".join(safe_name(name) for name in fish_only[:PRINT_LIMIT])
+        )
+    if brash_only:
+        print(
+            f"  only in brash ({len(brash_only)}): "
+            + ", ".join(safe_name(name) for name in brash_only[:PRINT_LIMIT])
+        )
+    return len(fish_only), len(brash_only), 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--brash", default=str(ROOT / "brash"))
+    args = parser.parse_args()
+
+    brash = Path(args.brash)
+    if not build_brash(brash):
+        return 2
+
+    try:
+        fish_cmd = fish_command()
+    except RuntimeError as err:
+        print(f"check-config: {err}", file=sys.stderr)
+        return 2
+
+    fish = run(fish_cmd)
+    if fish.returncode == 124:
+        print("check-config: fish probe timed out", file=sys.stderr)
+        return 1
+    brash_run = run([str(brash), "--load-config", "-c", PROBE])
+    if brash_run.returncode == 124:
+        print("check-config: brash probe timed out", file=sys.stderr)
+        return 1
+
+    fish_abbr, fish_funcs, fish_exports = split_sections(fish.stdout)
+    brash_abbr, brash_funcs, brash_exports = split_sections(brash_run.stdout)
+    if not fish_abbr or not brash_abbr:
+        print("check-config: probe produced no abbreviation output", file=sys.stderr)
+        return 1
+
+    fish_abbr_names = abbreviation_names(fish_abbr)
+    brash_abbr_names = abbreviation_names(brash_abbr)
+    abbr_fish, abbr_brash, _ = summarize(
+        "abbreviations", fish_abbr_names, brash_abbr_names
+    )
+
+    fish_func_set = set(fish_funcs)
+    brash_func_set = set(brash_funcs)
+    print(f"functions: fish={len(fish_func_set)} brash={len(brash_func_set)}")
+    fish_only_funcs = sorted(fish_func_set - brash_func_set)
+    brash_only_funcs = sorted(brash_func_set - fish_func_set)
+    explained_funcs = [
+        name
+        for name in brash_only_funcs
+        if name.startswith("__") or any(marker in name for marker in FISH_AUTOLOAD_MARKERS)
+    ]
+    unexplained_funcs = [name for name in brash_only_funcs if name not in explained_funcs]
+    print(
+        f"  fish-only {len(fish_only_funcs)} (autoload stubs), "
+        f"brash-only {len(brash_only_funcs)} "
+        f"({len(explained_funcs)} eagerly sourced helpers)"
+    )
+    if unexplained_funcs:
+        print(
+            "  unexplained brash-only functions: "
+            + ", ".join(safe_name(name) for name in unexplained_funcs[:PRINT_LIMIT])
+        )
+
+    fish_exp_set = set(fish_exports) - EXPLAINED_EXPORTS
+    brash_exp_set = set(brash_exports) - EXPLAINED_EXPORTS
+    print(f"exported: fish={len(fish_exp_set)} brash={len(brash_exp_set)}")
+    fish_only_exports = sorted(fish_exp_set - brash_exp_set)
+    brash_only_exports = sorted(brash_exp_set - fish_exp_set)
+    if fish_only_exports:
+        print(
+            f"  only in fish ({len(fish_only_exports)}): "
+            + ", ".join(safe_name(name) for name in fish_only_exports[:PRINT_LIMIT])
+        )
+    if brash_only_exports:
+        print(
+            f"  only in brash ({len(brash_only_exports)}): "
+            + ", ".join(safe_name(name) for name in brash_only_exports[:PRINT_LIMIT])
+        )
+
+    unexplained = abbr_fish + abbr_brash + len(fish_only_exports) + len(brash_only_exports) + len(unexplained_funcs)
+    print(f"unexplained names: {unexplained}")
+    if abbr_fish == 0 and abbr_brash == 0 and len(fish_abbr_names) == len(brash_abbr_names) and unexplained == 0:
+        print("config check: PASS")
+        return 0
+    print("config check: FAIL")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

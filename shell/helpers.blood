@@ -601,15 +601,19 @@ priv fn abbreviate_home(sh: shell.Shell, path: str) -> str {
 priv struct AbbrOpts {
     add: bool,
     show: bool,
+    list: bool,
     query: bool,
     erase: bool,
     at: u64,
 }
 
 priv fn AbbrOpts.new() -> AbbrOpts {
-    AbbrOpts { add: false, show: false, query: false, erase: false, at: 1u64 }
+    AbbrOpts { add: false, show: false, list: false, query: false, erase: false, at: 1u64 }
 }
 
+/// Parse fish's abbreviation flags. `--position` and `--function` take a value
+/// that is skipped here; regex and ignore-case do not change the stored entry
+/// for this minimal in-memory version.
 priv fn parse_abbr(argv: Vec<str>, mut o: AbbrOpts, io: shell.Io) -> bool needs { shell.job.JobSys } {
     while o.at < argv.len() {
         let arg: str = argv[o.at].clone()
@@ -622,26 +626,52 @@ priv fn parse_abbr(argv: Vec<str>, mut o: AbbrOpts, io: shell.Io) -> bool needs 
                 o.add = true
             } else if arg == "--show" {
                 o.show = true
+            } else if arg == "--list" {
+                o.list = true
             } else if arg == "--query" {
                 o.query = true
             } else if arg == "--erase" {
                 o.erase = true
+            } else if arg == "--regex" || arg == "--ignore-case" || arg == "--set-cursor" {
+                ()
+            } else if arg == "--position" || arg == "--function" {
+                o.at += 2u64
+                continue
+            } else if arg.starts_with("--position=") || arg.starts_with("--function=") {
+                ()
+            } else if arg.starts_with("--set-cursor=") {
+                ()
             } else {
                 shell.eval.write_stream(io.stderr, "abbr: ${arg}: unknown option\n")
                 return false
             }
         } else if arg.len() > 1u64 && arg.starts_with("-") {
+            let takes_value: bool = false
             for k in 1..arg.len() {
-                match arg.byte(k) {
-                    'a' => o.add = true,
-                    's' => o.show = true,
-                    'q' => o.query = true,
-                    'e' => o.erase = true,
-                    _ => {
-                        shell.eval.write_stream(io.stderr, "abbr: ${arg}: unknown option\n")
-                        return false
-                    }
+                let letter: u8 = arg.byte(k)
+                if letter == 97u8 {
+                    o.add = true
+                } else if letter == 115u8 {
+                    o.show = true
+                } else if letter == 101u8 {
+                    o.erase = true
+                } else if letter == 113u8 {
+                    o.query = true
+                } else if letter == 108u8 {
+                    o.list = true
+                } else if letter == 114u8 || letter == 105u8 || letter == 67u8 {
+                    ()
+                } else if letter == 112u8 || letter == 102u8 {
+                    takes_value = true
+                    break
+                } else {
+                    shell.eval.write_stream(io.stderr, "abbr: ${arg}: unknown option\n")
+                    return false
                 }
+            }
+            if takes_value {
+                o.at += 2u64
+                continue
             }
         } else {
             return true
@@ -651,8 +681,10 @@ priv fn parse_abbr(argv: Vec<str>, mut o: AbbrOpts, io: shell.Io) -> bool needs 
     true
 }
 
-/// The minimal `abbr` builtin: add, show, query and erase, in memory only.
-/// The abbr card replaces this with expansion and persistence.
+/// The minimal `abbr` builtin: add, show, list, query and erase, in memory
+/// only. Both `abbr NAME EXPANSION` (fish's legacy shape) and `abbr -a NAME
+/// EXPANSION...` are supported so the startup configuration loads its
+/// abbreviations. The abbr card replaces this with expansion and persistence.
 priv fn fn_abbr(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
     if argv.len() == 1u64 {
         return 0i32
@@ -661,21 +693,15 @@ priv fn fn_abbr(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs 
     if !parse_abbr(argv.clone(), mut opts, io) {
         return 2i32
     }
-    if opts.add {
-        if opts.at + 1u64 >= argv.len() {
-            shell.eval.write_stream(io.stderr, "abbr: add requires a name and an expansion\n")
-            return 2i32
-        }
-        let name: str = argv[opts.at].clone()
-        let expansion: str = argv[opts.at + 1u64].clone()
-        set_abbr(mut sh, name, expansion)
-        return 0i32
-    }
-    if opts.show {
+    if opts.show || opts.list {
         for i in 0..sh.abbrs.len() {
             let name: str = sh.abbrs[i].0.clone()
             let expansion: str = sh.abbrs[i].1.clone()
-            shell.eval.write_stream(io.stdout, "abbr -a -- ${escape_word(name)} ${escape_word(expansion)}\n")
+            if opts.list {
+                shell.eval.write_stream(io.stdout, "${escape_word(name)}\n")
+            } else {
+                shell.eval.write_stream(io.stdout, "abbr -a -- ${escape_word(name)} ${escape_word(expansion)}\n")
+            }
         }
         return 0i32
     }
@@ -694,7 +720,20 @@ priv fn fn_abbr(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs 
         }
         return 0i32
     }
-    let _ = io
+    if opts.at >= argv.len() {
+        if opts.add {
+            shell.eval.write_stream(io.stderr, "abbr: add requires a name and an expansion\n")
+            return 2i32
+        }
+        return 0i32
+    }
+    let name: str = argv[opts.at].clone()
+    let expansion: str = if opts.at + 1u64 < argv.len() {
+        std.text.join(argv.slice(opts.at + 1u64, argv.len()), " ")
+    } else {
+        ""
+    }
+    set_abbr(mut sh, name, expansion)
     0i32
 }
 

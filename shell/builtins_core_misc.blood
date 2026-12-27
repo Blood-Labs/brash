@@ -553,10 +553,16 @@ priv fn builtin_status(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.Jo
         return 0i32
     }
     let sub: str = argv[1].clone()
-    if sub == "is-interactive" || sub == "is-login" || sub == "is-block" || sub == "is-breakpoint" {
+    if sub == "is-interactive" || sub == "--is-interactive" || sub == "-i" {
         return 1i32
     }
-    if sub == "is-command-substitution" {
+    if sub == "is-login" || sub == "--is-login" || sub == "-l" {
+        return 1i32
+    }
+    if sub == "is-block" || sub == "--is-block" || sub == "-b" || sub == "is-breakpoint" {
+        return 1i32
+    }
+    if sub == "is-command-substitution" || sub == "--is-command-substitution" {
         return 1i32
     }
     if sub == "filename" || sub == "basename" {

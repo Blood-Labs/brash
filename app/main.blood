@@ -10,16 +10,21 @@ priv enum Mode {
     SilentExit,
     Version,
     Reject,
-    Command { script: str },
+    Command { script: str, load: bool },
     File { path: str, argv: Vec<str> },
 }
 
 /// Pure argument dispatch. `-c` takes exactly one script; a bare path is a
-/// script file with its remaining words as `$argv`.
+/// script file with its remaining words as `$argv`. `--load-config -c`
+/// explicitly asks for the user's startup files; plain `-c` stays side-effect
+/// free so tests and conformance runs never touch the live configuration.
 priv fn dispatch(args: Vec<str>) -> Mode {
+    if args.len() == 3u64 && args[0] == "--load-config" && args[1] == "-c" {
+        return .Command { script: args[2].clone(), load: true }
+    }
     if args.len() == 2u64 && args[0] == "-c" {
         if args[1] == "exit" { return .SilentExit }
-        return .Command { script: args[1].clone() }
+        return .Command { script: args[1].clone(), load: false }
     }
     if args.len() == 1u64 && args[0] == "--version" { return .Version }
     if !args.is_empty() && !args[0].starts_with("-") {
@@ -29,7 +34,7 @@ priv fn dispatch(args: Vec<str>) -> Mode {
     .Reject
 }
 
-priv fn run_source(source: str, argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, shell.job.JobSys } {
+priv fn run_source(source: str, argv: Vec<str>, load: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, shell.job.JobSys } {
     let parsed: lang.Parsed = lang.parse(source)
     if !parsed.errors.is_empty() || parsed.incomplete {
         let message: str = if parsed.errors.is_empty() {
@@ -43,6 +48,9 @@ priv fn run_source(source: str, argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
     let sh: shell.Shell = shell.Shell.new()
     sh.argv = argv.clone()
     let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    if load {
+        let _ = shell.config.load(mut sh, io)
+    }
     let status: i32 = shell.eval(mut sh, parsed.block, io)
     let code: i32 = if sh.flow is .Exit { sh.flow_status } else { status }
     if code < 0i32 {
@@ -76,9 +84,9 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             }
             if ok { 0u8 } else { 1u8 }
         },
-        .Command { script } => run_source(script, []),
+        .Command { script, load } => run_source(script, [], load),
         .File { path, argv } => match read_file(path) {
-            .Some(source) => run_source(source, argv),
+            .Some(source) => run_source(source, argv, false),
             .None => {
                 std.sys.Stdio.eprintln("brash: cannot read ${path}")
                 127u8
