@@ -49,8 +49,8 @@ pub fn run(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> nee
     }
 }
 
-/// Whether `name` is a builtin this shell implements. `math` and `string`
-/// count while they live in `shell.eval`.
+/// Whether `name` is a builtin this shell implements. `string`, `math` and
+/// `path` live in `shell.builtins_text`.
 pub fn is_builtin(name: str) -> bool {
     match name {
         "set" => true,
@@ -83,6 +83,7 @@ pub fn is_builtin(name: str) -> bool {
         "umask" => true,
         "math" => true,
         "string" => true,
+        "path" => true,
         _ => false,
     }
 }

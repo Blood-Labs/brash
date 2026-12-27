@@ -1,0 +1,760 @@
+/// Regex, math and path implementations for `shell.builtins_text`, split out
+/// only to keep each file under 1,000 lines. The dispatch and `string` live
+/// in `shell/builtins_text.blood`.
+namespace shell.builtins_text_math
+
+
+pub fn compile_regex(pattern: str, icase: bool) -> Option<regex.Matcher> {
+    let pat: str = if icase { "(?i)${pattern}" } else { pattern.clone() }
+    try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions { })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+pub fn regex_unsupported(io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    shell.eval.write_stream(io.stderr, "brash: regex patterns with lookaround or backreferences are not supported\n")
+    2i32
+}
+
+priv fn group_text(cap: regex.Captures, hay: str, idx: u64) -> Option<str> {
+    cap.text(hay, idx)
+}
+
+pub fn lower_for_find(text: str, icase: bool) -> str {
+    if icase { shell.builtins_text.lower_text(text) } else { text.clone() }
+}
+
+priv fn find_text(hay: str, needle: str, icase: bool, from: u64) -> Option<u64> {
+    if needle.is_empty() || from > hay.len() {
+        return .None
+    }
+    let h: str = lower_for_find(hay, icase)
+    let n: str = lower_for_find(needle, icase)
+    try { .Some(h.find_from(n, from)?) } catch { NotFound { .. } => .None }
+}
+
+pub fn replace_literal(text: str, old: str, new: str, all: bool, icase: bool) -> (str, u64) {
+    let out: str = ""
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let stop: bool = false
+    while !stop {
+        match find_text(text.clone(), old.clone(), icase, at) {
+            .Some(lo) => {
+                out.push(text[at..lo].clone())
+                out.push(new.clone())
+                at = lo + old.len()
+                count += 1u64
+                if !all || old.is_empty() {
+                    stop = true
+                }
+            }
+            .None => stop = true,
+        }
+    }
+    out.push(text[at..text.len()].clone())
+    (out, count)
+}
+
+priv fn expand_template(repl: str, hay: str, cap: regex.Captures) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < repl.len() {
+        let b: u8 = repl.byte(i)
+        if b == 92u8 && i + 1u64 < repl.len() {
+            let n: u8 = repl.byte(i + 1u64)
+            let ch: u8 = match n {
+                116u8 => 9u8,
+                110u8 => 10u8,
+                114u8 => 13u8,
+                _ => n,
+            }
+            std.text.push_scalar(mut out, ch.to_u32())
+            i += 2u64
+            continue
+        }
+        if b == 36u8 && i + 1u64 < repl.len() {
+            let next: u8 = repl.byte(i + 1u64)
+            if next == 123u8 {
+                let close: u64 = try { repl.find_from("}", i + 2u64)? } catch { NotFound { .. } => repl.len() }
+                let name: str = repl[i + 2u64..close].clone()
+                out.push(template_value(name.clone(), hay.clone(), cap.clone()))
+                i = close + 1u64
+                continue
+            }
+            if next >= 48u8 && next <= 57u8 {
+                let start: u64 = i + 1u64
+                let end: u64 = start
+                while end < repl.len() && repl.byte(end) >= 48u8 && repl.byte(end) <= 57u8 {
+                    end += 1u64
+                }
+                let idx: u64 = shell.eval.int_or(repl[start..end].clone(), 0i64).to_u64()
+                out.push(group_text(cap.clone(), hay.clone(), idx) ?? "")
+                i = end
+                continue
+            }
+            let start: u64 = i + 1u64
+            let end: u64 = start
+            while end < repl.len() {
+                let c: u8 = repl.byte(end)
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+                    end += 1u64
+                } else {
+                    break
+                }
+            }
+            if end > start {
+                out.push(template_value(repl[start..end].clone(), hay.clone(), cap.clone()))
+                i = end
+                continue
+            }
+            out.push("$")
+            i += 1u64
+            continue
+        }
+        std.text.push_scalar(mut out, b.to_u32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn template_value(name: str, hay: str, cap: regex.Captures) -> str {
+    if !name.is_empty() && name.byte(0) >= 48u8 && name.byte(0) <= 57u8 {
+        let idx: u64 = shell.eval.int_or(name, 0i64).to_u64()
+        return group_text(cap.clone(), hay, idx) ?? ""
+    }
+    match cap.name(name) {
+        .Some(sp) => hay[sp.lo..sp.hi].clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn replace_regex(text: str, m: regex.Matcher, repl: str, all: bool) -> (str, u64) {
+    let caps: Vec<regex.Captures> = m.captures_all(text.clone())
+    if caps.is_empty() {
+        return (text.clone(), 0u64)
+    }
+    let out: str = ""
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let limit: u64 = if all { caps.len() } else { 1u64 }
+    for j in 0..limit {
+        let cap: regex.Captures = caps[j].clone()
+        match cap.get(0u64) {
+            .Some(sp) => {
+                if sp.lo < at {
+                    continue
+                }
+                out.push(text[at..sp.lo].clone())
+                out.push(expand_template(repl.clone(), text.clone(), cap.clone()))
+                at = sp.hi
+                count += 1u64
+            }
+            .None => (),
+        }
+    }
+    out.push(text[at..text.len()].clone())
+    (out, count)
+}
+
+priv struct MathError {
+    msg: str,
+}
+
+pub fn builtin_math(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: shell.builtins_text.Opts = shell.builtins_text.parse_opts(argv.slice(1u64, argv.len()), ["scale", "base"], ["scale", "base", "help"], [("s", "scale"), ("b", "base")])
+    if o.has("help") {
+        shell.eval.write_stream(io.stdout, "usage: math [-s N] EXPRESSION\n")
+        return 0i32
+    }
+    if o.opt("base") is .Some(_) {
+        return shell.builtins_text.unsupported(io, "math --base")
+    }
+    let scale: i64 = match o.opt("scale") {
+        .Some(v) => if v == "max" { 15i64 } else { shell.eval.int_or(v, 99i64) },
+        .None => 6i64,
+    }
+    if scale < 0i64 || scale > 15i64 {
+        shell.eval.write_stream(io.stderr, "brash: math: invalid scale value\n")
+        return 2i32
+    }
+    if o.words.is_empty() {
+        shell.eval.write_stream(io.stderr, "brash: math: too few arguments\n")
+        return 1i32
+    }
+    let expr: str = std.text.join(o.words.clone(), " ")
+    let cleaned: str = expr.replace("_", "")
+    let toks: Vec<str> = math_tokens(cleaned.clone())
+    let at: u64 = 0u64
+    let result: f64 = try {
+        math_add(toks.clone(), mut at)?
+    } catch {
+        MathError { msg } => {
+            shell.eval.write_stream(io.stderr, "brash: math: ${msg}\n")
+            return 1i32
+        }
+    }
+    if at < toks.len() {
+        shell.eval.write_stream(io.stderr, "brash: math: missing operator\n")
+        return 1i32
+    }
+    if std.f64.is_nan(result) || std.f64.is_infinite(result) {
+        shell.eval.write_stream(io.stderr, "brash: math: result is not a number\n")
+        return 1i32
+    }
+    shell.eval.write_stream(io.stdout, "${format_number(result, scale)}\n")
+    0i32
+}
+
+priv fn math_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn math_hex_digit(b: u8) -> bool {
+    math_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn math_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn math_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        if math_digit(b) || (b == 46u8 && i + 1u64 < text.len() && math_digit(text.byte(i + 1u64))) {
+            let start: u64 = i
+            if b == 48u8 && i + 1u64 < text.len() && (text.byte(i + 1u64) == 120u8 || text.byte(i + 1u64) == 88u8) {
+                i += 2u64
+                while i < text.len() && math_hex_digit(text.byte(i)) {
+                    i += 1u64
+                }
+                out.push(text[start..i].clone())
+                continue
+            }
+            while i < text.len() && (math_digit(text.byte(i)) || text.byte(i) == 46u8) {
+                i += 1u64
+            }
+            if i < text.len() && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+                let save: u64 = i
+                i += 1u64
+                if i < text.len() && (text.byte(i) == 43u8 || text.byte(i) == 45u8) {
+                    i += 1u64
+                }
+                if i < text.len() && math_digit(text.byte(i)) {
+                    while i < text.len() && math_digit(text.byte(i)) {
+                        i += 1u64
+                    }
+                } else {
+                    i = save
+                }
+            }
+            out.push(text[start..i].clone())
+            continue
+        }
+        if math_letter(b) {
+            let start: u64 = i
+            while i < text.len() && (math_letter(text.byte(i)) || math_digit(text.byte(i)) || text.byte(i) == 95u8) {
+                i += 1u64
+            }
+            out.push(text[start..i].clone())
+            continue
+        }
+        out.push(text[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn math_add(toks: Vec<str>, mut at: u64) -> f64 fails { MathError } {
+    let left: f64 = math_mul(toks.clone(), mut at)?
+    loop {
+        if at >= toks.len() {
+            break
+        }
+        let op: str = toks[at].clone()
+        if op != "+" && op != "-" {
+            break
+        }
+        at += 1u64
+        let rhs: f64 = math_mul(toks.clone(), mut at)?
+        if op == "+" {
+            left = left + rhs
+        } else {
+            left = left - rhs
+        }
+    }
+    left
+}
+
+priv fn math_mul(toks: Vec<str>, mut at: u64) -> f64 fails { MathError } {
+    let left: f64 = math_pow(toks.clone(), mut at)?
+    loop {
+        if at >= toks.len() {
+            break
+        }
+        let op: str = toks[at].clone()
+        if op != "*" && op != "x" && op != "/" && op != "%" {
+            break
+        }
+        at += 1u64
+        let rhs: f64 = math_pow(toks.clone(), mut at)?
+        if op == "/" || op == "%" {
+            if rhs == 0.0 {
+                fail MathError { msg: "division by zero" }
+            }
+        }
+        if op == "*" || op == "x" {
+            left = left * rhs
+        } else if op == "/" {
+            left = left / rhs
+        } else {
+            let q: f64 = std.f64.trunc(left / rhs)
+            left = left - q * rhs
+        }
+    }
+    left
+}
+
+priv fn math_pow(toks: Vec<str>, mut at: u64) -> f64 fails { MathError } {
+    let base: f64 = math_unary(toks.clone(), mut at)?
+    if at < toks.len() && toks[at] == "^" {
+        at += 1u64
+        let exp: f64 = math_pow(toks.clone(), mut at)?
+        return std.f64.pow(base, exp)
+    }
+    base
+}
+
+priv fn math_unary(toks: Vec<str>, mut at: u64) -> f64 fails { MathError } {
+    if at >= toks.len() {
+        fail MathError { msg: "too few arguments" }
+    }
+    let t: str = toks[at].clone()
+    if t == "-" {
+        at += 1u64
+        return -math_unary(toks.clone(), mut at)?
+    }
+    if t == "+" {
+        at += 1u64
+        return math_unary(toks.clone(), mut at)?
+    }
+    math_atom(toks, mut at)?
+}
+
+priv fn math_atom(toks: Vec<str>, mut at: u64) -> f64 fails { MathError } {
+    if at >= toks.len() {
+        fail MathError { msg: "too few arguments" }
+    }
+    let t: str = toks[at].clone()
+    if t == "(" {
+        at += 1u64
+        let v: f64 = math_add(toks.clone(), mut at)?
+        if at >= toks.len() || toks[at] != ")" {
+            fail MathError { msg: "unbalanced parentheses" }
+        }
+        at += 1u64
+        return v
+    }
+    match math_number(t.clone()) {
+        .Some(v) => {
+            at += 1u64
+            return v
+        }
+        .None => (),
+    }
+    if math_letter(t.byte(0u64)) {
+        if t == "e" {
+            at += 1u64
+            return std.f64.E
+        }
+        if t == "pi" {
+            at += 1u64
+            return std.f64.PI
+        }
+        if t == "tau" {
+            at += 1u64
+            return std.f64.TAU
+        }
+        at += 1u64
+        let args: Vec<f64> = []
+        if at < toks.len() && toks[at] == "(" {
+            at += 1u64
+            if at < toks.len() && toks[at] != ")" {
+                loop {
+                    args.push(math_add(toks.clone(), mut at)?)
+                    if at < toks.len() && toks[at] == "," {
+                        at += 1u64
+                        continue
+                    }
+                    break
+                }
+            }
+            if at >= toks.len() || toks[at] != ")" {
+                fail MathError { msg: "unbalanced parentheses" }
+            }
+            at += 1u64
+        } else {
+            args.push(math_unary(toks.clone(), mut at)?)
+            while at < toks.len() && toks[at] == "," {
+                at += 1u64
+                args.push(math_unary(toks.clone(), mut at)?)
+            }
+        }
+        return math_apply(t.clone(), args)?
+    }
+    fail MathError { msg: "invalid expression" }
+}
+
+priv fn math_number(text: str) -> Option<f64> {
+    if text.len() >= 2u64 && text.starts_with("0x") || text.starts_with("0X") {
+        let value: f64 = 0.0
+        for i in 2u64..text.len() {
+            let b: u8 = text.byte(i)
+            let d: u32 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u32()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u32()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u32()
+            } else {
+                return .None
+            }
+            value = value * 16.0 + d.to_f64()
+        }
+        return .Some(value)
+    }
+    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn math_arg(args: Vec<f64>, i: u64) -> f64 fails { MathError } {
+    if i >= args.len() {
+        fail MathError { msg: "too few arguments" }
+    }
+    args[i]
+}
+
+priv fn math_fac(n: f64) -> f64 {
+    let k: i64 = std.f64.floor(n).to_i64()
+    let acc: f64 = 1.0
+    for j in 1i64..=k {
+        acc = acc * j.to_f64()
+    }
+    acc
+}
+
+priv fn math_ncr(n: f64, r: f64) -> f64 {
+    let nn: i64 = std.f64.floor(n).to_i64()
+    let rr: i64 = std.f64.floor(r).to_i64()
+    if rr < 0i64 || nn < rr {
+        return 0.0
+    }
+    let acc: f64 = 1.0
+    for j in 0i64..rr {
+        acc = acc * (nn - j).to_f64()
+        acc = acc / (j + 1i64).to_f64()
+    }
+    acc
+}
+
+priv fn math_apply(name: str, args: Vec<f64>) -> f64 fails { MathError } {
+    match name {
+        "abs" => std.f64.abs(math_arg(args.clone(), 0u64)?),
+        "sqrt" => std.f64.sqrt(math_arg(args.clone(), 0u64)?),
+        "floor" => std.f64.floor(math_arg(args.clone(), 0u64)?),
+        "ceil" => std.f64.ceil(math_arg(args.clone(), 0u64)?),
+        "round" => std.f64.round(math_arg(args.clone(), 0u64)?),
+        "sin" => std.f64.sin(math_arg(args.clone(), 0u64)?),
+        "cos" => std.f64.cos(math_arg(args.clone(), 0u64)?),
+        "tan" => std.f64.tan(math_arg(args.clone(), 0u64)?),
+        "asin" => std.f64.asin(math_arg(args.clone(), 0u64)?),
+        "acos" => std.f64.acos(math_arg(args.clone(), 0u64)?),
+        "atan" => std.f64.atan(math_arg(args.clone(), 0u64)?),
+        "sinh" => std.f64.sinh(math_arg(args.clone(), 0u64)?),
+        "cosh" => std.f64.cosh(math_arg(args.clone(), 0u64)?),
+        "tanh" => std.f64.tanh(math_arg(args.clone(), 0u64)?),
+        "exp" => std.f64.exp(math_arg(args.clone(), 0u64)?),
+        "ln" => std.f64.ln(math_arg(args.clone(), 0u64)?),
+        "log" => std.f64.log10(math_arg(args.clone(), 0u64)?),
+        "log10" => std.f64.log10(math_arg(args.clone(), 0u64)?),
+        "log2" => std.f64.log2(math_arg(args.clone(), 0u64)?),
+        "atan2" => std.f64.atan2(math_arg(args.clone(), 0u64)?, math_arg(args.clone(), 1u64)?),
+        "pow" => std.f64.pow(math_arg(args.clone(), 0u64)?, math_arg(args.clone(), 1u64)?),
+        "fac" => math_fac(math_arg(args.clone(), 0u64)?),
+        "ncr" => math_ncr(math_arg(args.clone(), 0u64)?, math_arg(args.clone(), 1u64)?),
+        "npr" => math_ncr(math_arg(args.clone(), 0u64)?, math_arg(args.clone(), 1u64)?) * math_fac(math_arg(args.clone(), 1u64)?),
+        "max" => {
+            if args.is_empty() {
+                fail MathError { msg: "too few arguments" }
+            }
+            let best: f64 = args[0]
+            for v in args.slice(1u64, args.len()) {
+                best = std.f64.max(best, v)
+            }
+            best
+        }
+        "min" => {
+            if args.is_empty() {
+                fail MathError { msg: "too few arguments" }
+            }
+            let best: f64 = args[0]
+            for v in args.slice(1u64, args.len()) {
+                best = std.f64.min(best, v)
+            }
+            best
+        }
+        "bitand" => {
+            let a: i64 = std.f64.trunc(math_arg(args.clone(), 0u64)?).to_i64()
+            let b: i64 = std.f64.trunc(math_arg(args.clone(), 1u64)?).to_i64()
+            (a & b).to_f64()
+        }
+        "bitor" => {
+            let a: i64 = std.f64.trunc(math_arg(args.clone(), 0u64)?).to_i64()
+            let b: i64 = std.f64.trunc(math_arg(args.clone(), 1u64)?).to_i64()
+            (a | b).to_f64()
+        }
+        "bitxor" => {
+            let a: i64 = std.f64.trunc(math_arg(args.clone(), 0u64)?).to_i64()
+            let b: i64 = std.f64.trunc(math_arg(args.clone(), 1u64)?).to_i64()
+            (a ^ b).to_f64()
+        }
+        _ => fail MathError { msg: "unknown function ${name}" },
+    }
+}
+
+priv fn format_number(x: f64, scale: i64) -> str {
+    let sc: i64 = shell.builtins_text.clamp_i64(scale, 0i64, 15i64)
+    if sc == 0i64 {
+        if x > 9.2e18 || x < -9.2e18 {
+            return std.text.show(x)
+        }
+        let n: i64 = std.f64.trunc(x).to_i64()
+        return "${n}"
+    }
+    let unit: i64 = 1i64
+    for _k in 0i64..sc {
+        unit = unit * 10i64
+    }
+    let scaled: f64 = std.f64.round(x * unit.to_f64())
+    if scaled > 9.2e18 || scaled < -9.2e18 {
+        return std.text.show(x)
+    }
+    let n: i64 = scaled.to_i64()
+    let neg: bool = n < 0i64
+    let a: i64 = if neg { -n } else { n }
+    let whole: i64 = a / unit
+    let frac: i64 = a % unit
+    let out: str = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    if frac > 0i64 {
+        let digits: str = ""
+        std.text.push_i64(mut digits, frac)
+        out.push(".")
+        let pad: i64 = sc - digits.len().to_i64()
+        for _k in 0i64..pad {
+            out.push("0")
+        }
+        let end: u64 = digits.len()
+        while end > 0u64 && digits.byte(end - 1u64) == 48u8 {
+            end -= 1u64
+        }
+        out.push(digits[0u64..end].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// path
+
+pub fn builtin_path(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        return shell.builtins_text.unsupported(io, "path without a subcommand")
+    }
+    let sub: str = argv[1].clone()
+    let rest: Vec<str> = argv.slice(2u64, argv.len())
+    match sub {
+        "basename" => path_parts(rest, io, .Basename),
+        "dirname" => path_parts(rest, io, .Dirname),
+        "extension" => path_parts(rest, io, .Extension),
+        "normalize" => path_parts(rest, io, .Normalize),
+        "resolve" => path_parts(rest, io, .Resolve),
+        _ => shell.builtins_text.unsupported(io, "path ${sub}"),
+    }
+}
+
+priv enum PathOp {
+    Basename,
+    Dirname,
+    Extension,
+    Normalize,
+    Resolve,
+}
+
+priv fn basename_of(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/"
+    }
+    let i: u64 = end
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 {
+        i -= 1u64
+    }
+    path[i..end].clone()
+}
+
+priv fn dirname_of(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let has_text: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) != 47u8 {
+            has_text = true
+        }
+    }
+    if !has_text {
+        if path.len() == 2u64 && path == "//" {
+            return "//"
+        }
+        return "/"
+    }
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let i: u64 = end
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return "."
+    }
+    let prefix: str = path[0u64..i - 1u64].clone()
+    if prefix.is_empty() {
+        return "/"
+    }
+    let pe: u64 = prefix.len()
+    while pe > 1u64 && prefix.byte(pe - 1u64) == 47u8 {
+        pe -= 1u64
+    }
+    if pe == 0u64 {
+        return "/"
+    }
+    prefix[0u64..pe].clone()
+}
+
+priv fn extension_of(path: str) -> str {
+    let base: str = basename_of(path.clone())
+    if base.is_empty() || base == "/" || base == "." || base == ".." {
+        return ""
+    }
+    let dot: Option<u64> = try { .Some(base.rfind(".")?) } catch { NotFound { .. } => .None }
+    let at: u64 = match dot {
+        .Some(j) => j,
+        .None => return "",
+    }
+    if at == 0u64 {
+        return ""
+    }
+    if at == base.len() - 1u64 {
+        return "."
+    }
+    base[at..base.len()].clone()
+}
+
+priv fn normalize_of(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let abs: bool = path.starts_with("/")
+    let stack: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                let _dropped: str = stack.pop() ?? ""
+            } else if !abs {
+                stack.push(part.clone())
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    let body: str = std.text.join(stack, "/")
+    let result: str = if abs { "/${body}" } else { body }
+    if result.is_empty() {
+        return "."
+    }
+    if result.starts_with("-") {
+        return "./${result}"
+    }
+    result
+}
+
+priv fn path_parts(rest: Vec<str>, io: shell.Io, op: PathOp) -> i32 needs { shell.job.JobSys } {
+    let o: shell.builtins_text.Opts = shell.builtins_text.parse_opts(rest, [], ["null-in", "null-out", "quiet"], [("z", "null-in"), ("Z", "null-out"), ("q", "quiet")])
+    let ins: Vec<str> = if o.has("null-in") && o.words.is_empty() {
+        shell.builtins_text.stdin_nul(io)
+    } else {
+        shell.builtins_text.inputs(o.words.clone(), io)
+    }
+    let quiet: bool = o.has("quiet")
+    let sep: str = if o.has("null-out") { shell.builtins_text.nul_sep() } else { "\n".clone() }
+    let out: str = ""
+    let any: bool = false
+    for path in ins {
+        let text: str = match op {
+            .Basename => basename_of(path.clone()),
+            .Dirname => dirname_of(path.clone()),
+            .Extension => extension_of(path.clone()),
+            .Normalize => normalize_of(path.clone()),
+            .Resolve => {
+                if path.is_empty() {
+                    ""
+                } else {
+                    let joined: str = if path.starts_with("/") {
+                        path.clone()
+                    } else {
+                        "${shell.job.getcwd()}/${path}"
+                    }
+                    normalize_of(joined)
+                }
+            }
+        }
+        let ok: bool = match op {
+            .Basename => text != path,
+            .Dirname => text != path,
+            .Extension => !text.is_empty(),
+            .Normalize => text != path,
+            .Resolve => !path.is_empty(),
+        }
+        if ok {
+            any = true
+        }
+        if !quiet {
+            if match op { .Resolve => path.is_empty(), _ => false } {
+                continue
+            }
+            out.push(text)
+            out.push(sep.clone())
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}

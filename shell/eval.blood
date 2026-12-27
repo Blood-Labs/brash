@@ -19,8 +19,8 @@ pub fn eval(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs {
 }
 
 /// Run a builtin by name, or `.None` when the name is not a builtin. The core
-/// table is `shell.builtins_core.run`; `math` and `string` stay here until the
-/// `builtins-text` card owns them.
+/// table is `shell.builtins_core.run`; `string`, `math` and `path` live in
+/// `shell.builtins_text`.
 pub fn run_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
     if argv.is_empty() {
         return .None
@@ -28,19 +28,12 @@ pub fn run_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<
     if shell.builtins_core.run(mut sh, argv.clone(), io) is .Some(code) {
         return .Some(code)
     }
-    text_builtin(argv, io)
+    shell.builtins_text.run(argv, io)
 }
 
-/// The text builtins (`math`, `string`), or `.None`.
+/// The text builtins (`string`, `math`, `path`), or `.None`.
 pub fn text_builtin(argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys } {
-    if argv.is_empty() {
-        return .None
-    }
-    match argv[0].clone() {
-        "math" => .Some(builtin_math(argv, io)),
-        "string" => .Some(builtin_string(argv, io)),
-        _ => .None,
-    }
+    shell.builtins_text.run(argv, io)
 }
 
 /// Import the process environment into the shell's variables.
@@ -345,7 +338,7 @@ priv fn run_switch(mut sh: shell.Shell, move value: lang.Word, cases: Vec<lang.C
         let c: lang.Case = cases[i].clone()
         for k in 0..c.patterns.len() {
             let pattern: str = lang.expand.word_text(c.patterns[k].clone())
-            if match_pattern(pattern, text) {
+            if shell.builtins_text.wildcard_match(pattern, text.clone()) {
                 return run_block(mut sh, c.body, io)
             }
         }

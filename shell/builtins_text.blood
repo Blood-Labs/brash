@@ -1,0 +1,964 @@
+/// The text builtins: `string`, `math` and `path`. The core table lives in
+/// `shell.builtins_core`; `shell.eval.run_builtin` tries core first, then this.
+/// Regex matching goes through `pkg/regex`; patterns it refuses (lookaround,
+/// backreferences) exit 2 with a message. Every expected string below was
+/// checked with `fish --no-config -c`.
+namespace shell.builtins_text
+
+// ---------------------------------------------------------------------------
+// Dispatch
+
+pub fn run(argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys } {
+    if argv.is_empty() {
+        return .None
+    }
+    match argv[0].clone() {
+        "string" => .Some(builtin_string(argv, io)),
+        "math" => .Some(shell.builtins_text_math.builtin_math(argv, io)),
+        "path" => .Some(shell.builtins_text_math.builtin_path(argv, io)),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Option parsing
+
+pub struct Opts {
+    pub flags: Set<str>,
+    pub vals: Map<str, str>,
+    pub words: Vec<str>,
+}
+
+pub fn Opts.has(o: Opts, name: str) -> bool { o.flags.contains(name) }
+
+pub fn Opts.opt(o: Opts, name: str) -> Option<str> { o.vals.get_cloned(name) }
+
+pub fn Opts.value(o: Opts, name: str, fallback: str) -> str {
+    match o.vals.get_cloned(name) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+pub fn Opts.int(o: Opts, name: str, fallback: i64) -> i64 {
+    match o.vals.get_cloned(name) {
+        .Some(v) => shell.eval.int_or(v, fallback),
+        .None => fallback,
+    }
+}
+
+priv fn opt_alias(short: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in short {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Split `argv` into boolean flags, valued flags and positionals. A `-` word
+/// whose letters are none of `short` stays a positional, so `math -2` works.
+pub fn parse_opts(argv: Vec<str>, valued: Vec<str>, known: Vec<str>, short: Vec<(str, str)>) -> Opts {
+    let flags: Set<str> = Set.new()
+    let vals: Map<str, str> = Map.new()
+    let words: Vec<str> = []
+    let i: u64 = 0u64
+    let literal: bool = false
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        if literal {
+            words.push(a)
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            literal = true
+            i += 1u64
+            continue
+        }
+        if a.len() > 2u64 && a.starts_with("--") {
+            let body: str = a[2u64..a.len()].clone()
+            let eq: Option<u64> = try { .Some(body.find("=")?) } catch { NotFound { .. } => .None }
+            let name: str = match eq {
+                .Some(at) => body[0u64..at].clone(),
+                .None => body.clone(),
+            }
+            if known.contains(name.clone()) {
+                if eq is .Some(at) {
+                    vals.insert(name.clone(), body[at + 1u64..body.len()].clone())
+                } else if valued.contains(name.clone()) && i + 1u64 < argv.len() {
+                    vals.insert(name.clone(), argv[i + 1u64].clone())
+                    i += 1u64
+                } else {
+                    flags.insert(name.clone())
+                }
+                i += 1u64
+                continue
+            }
+        } else if a.len() > 1u64 && a.starts_with("-") {
+            let body: str = a[1u64..a.len()].clone()
+            let first: str = body[0u64..1u64].clone()
+            if opt_alias(short.clone(), first.clone()) is .Some(name) {
+                if valued.contains(name.clone()) {
+                    let value: str = if body.len() > 1u64 {
+                        body[1u64..body.len()].clone()
+                    } else if i + 1u64 < argv.len() {
+                        let v: str = argv[i + 1u64].clone()
+                        i += 1u64
+                        v
+                    } else {
+                        ""
+                    }
+                    vals.insert(name.clone(), value)
+                    i += 1u64
+                    continue
+                }
+                let all_known: bool = true
+                for j in 0..body.len() {
+                    let ch: str = body[j..j + 1u64].clone()
+                    if opt_alias(short.clone(), ch) is .None {
+                        all_known = false
+                    }
+                }
+                if all_known {
+                    for j in 0..body.len() {
+                        let ch: str = body[j..j + 1u64].clone()
+                        flags.insert(opt_alias(short.clone(), ch) ?? ch)
+                    }
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        words.push(a)
+        i += 1u64
+    }
+    Opts { flags, vals, words }
+}
+
+// ---------------------------------------------------------------------------
+// Shared text helpers
+
+priv fn units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn text_of(units_in: Vec<u32>) -> str {
+    let out: str = ""
+    for u in units_in {
+        std.text.push_scalar(mut out, u)
+    }
+    out
+}
+
+priv fn char_len(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _c: u32 in text.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn chars_before(text: str, byte_at: u64) -> u64 {
+    let end: u64 = if byte_at > text.len() { text.len() } else { byte_at }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        let d: std.text.Decoded = std.text.decode_char(text.clone(), i)
+        i += d.len
+        n += 1u64
+    }
+    n
+}
+
+priv fn stdin_lines(io: shell.Io) -> Vec<str> needs { shell.job.JobSys } {
+    let bytes: Vec<u8> = shell.job.read_fd(io.stdin)
+    let raw: str = std.text.from_utf8_lossy(bytes.view_of())
+    let lines: Vec<str> = raw.split("\n")
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() {
+        return lines.slice(0u64, lines.len() - 1u64)
+    }
+    lines
+}
+
+/// A one-byte NUL string, for fish's `path -z` and `path -Z`.
+pub fn nul_sep() -> str {
+    let s: str = ""
+    std.text.push_scalar(mut s, 0u32)
+    s
+}
+
+pub fn stdin_nul(io: shell.Io) -> Vec<str> needs { shell.job.JobSys } {
+    let bytes: Vec<u8> = shell.job.read_fd(io.stdin)
+    let raw: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parts: Vec<str> = raw.split(nul_sep())
+    if parts.len() > 0u64 && parts[parts.len() - 1u64].is_empty() {
+        return parts.slice(0u64, parts.len() - 1u64)
+    }
+    parts
+}
+
+pub fn inputs(words: Vec<str>, io: shell.Io) -> Vec<str> needs { shell.job.JobSys } {
+    if !words.is_empty() {
+        return words.clone()
+    }
+    stdin_lines(io)
+}
+
+pub fn unsupported(io: shell.Io, feature: str) -> i32 needs { shell.job.JobSys } {
+    shell.eval.write_stream(io.stderr, "brash: ${feature} is not supported\n")
+    2i32
+}
+
+// ---------------------------------------------------------------------------
+// string
+
+priv fn builtin_string(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        return 1i32
+    }
+    let sub: str = argv[1].clone()
+    let rest: Vec<str> = argv.slice(2u64, argv.len())
+    match sub {
+        "length" => str_length(rest, io),
+        "upper" => str_case(rest, io, true),
+        "lower" => str_case(rest, io, false),
+        "sub" => str_sub(rest, io),
+        "split" => str_split(rest, io),
+        "join" => str_join(rest, io),
+        "trim" => str_trim(rest, io),
+        "repeat" => str_repeat(rest, io),
+        "pad" => str_pad(rest, io),
+        "escape" => str_escape(rest, io),
+        "collect" => str_collect(rest, io),
+        "replace" => str_replace(rest, io),
+        "match" => str_match(rest, io),
+        _ => unsupported(io, "string ${sub}"),
+    }
+}
+
+priv fn str_length(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["quiet"], [("q", "quiet")])
+    let quiet: bool = o.has("quiet")
+    let any: bool = false
+    let out: str = ""
+    for line in inputs(o.words.clone(), io) {
+        let n: u64 = char_len(line)
+        if n > 0u64 {
+            any = true
+        }
+        if !quiet {
+            out.push("${n}\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn str_case(rest: Vec<str>, io: shell.Io, upper: bool) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["quiet"], [("q", "quiet")])
+    let quiet: bool = o.has("quiet")
+    let any: bool = false
+    let out: str = ""
+    for line in inputs(o.words.clone(), io) {
+        if line.len() > 0u64 {
+            any = true
+        }
+        if !quiet {
+            if upper {
+                out.push(upper_text(line))
+            } else {
+                out.push(lower_text(line))
+            }
+            out.push("\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn upper_text(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if c >= 'a' && c <= 'z' {
+            std.text.push_scalar(mut out, c - 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn lower_text(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut out, c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn str_sub(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["start", "end", "length"], ["start", "end", "length", "quiet"], [("s", "start"), ("e", "end"), ("l", "length"), ("q", "quiet")])
+    let end_opt: Option<str> = o.opt("end")
+    let len_opt: Option<str> = o.opt("length")
+    if end_opt is .Some(_) && len_opt is .Some(_) {
+        shell.eval.write_stream(io.stderr, "brash: string sub: --end and --length are mutually exclusive\n")
+        return 2i32
+    }
+    let start: i64 = match o.opt("start") {
+        .Some(v) => shell.eval.int_or(v, 0i64),
+        .None => 1i64,
+    }
+    if start == 0i64 {
+        shell.eval.write_stream(io.stderr, "brash: string sub: Invalid start value '0'\n")
+        return 2i32
+    }
+    let end_v: i64 = match end_opt {
+        .Some(v) => {
+            let parsed: i64 = shell.eval.int_or(v, 0i64)
+            if parsed == 0i64 {
+                shell.eval.write_stream(io.stderr, "brash: string sub: Invalid end value '0'\n")
+                return 2i32
+            }
+            parsed
+        }
+        .None => 0i64,
+    }
+    let length: i64 = match len_opt {
+        .Some(v) => shell.eval.int_or(v, -1i64),
+        .None => -1i64,
+    }
+    let quiet: bool = o.has("quiet")
+    let ins: Vec<str> = inputs(o.words.clone(), io)
+    let out: str = ""
+    for line in ins.clone() {
+        let n: i64 = char_len(line.clone()).to_i64()
+        let from: i64 = if start > 0i64 { start - 1i64 } else { n + start }
+        let to: i64 = if end_v != 0i64 {
+            if end_v > 0i64 { end_v } else { n + end_v }
+        } else if length >= 0i64 {
+            from + length
+        } else {
+            n
+        }
+        let a: u64 = clamp_i64(from, 0i64, n).to_u64()
+        let b: u64 = clamp_i64(if to < from { from } else { to }, 0i64, n).to_u64()
+        let cs: Vec<u32> = units(line)
+        if !quiet {
+            out.push(text_of(cs.slice(a, b)))
+            out.push("\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if ins.len() > 0u64 { 0i32 } else { 1i32 }
+}
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn find_occurrences(text: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.is_empty() {
+        return out
+    }
+    let from: u64 = 0u64
+    loop {
+        let at: u64 = try { text.find_from(needle.clone(), from)? } catch { NotFound { .. } => break }
+        out.push(at)
+        from = at + needle.len()
+        if from > text.len() {
+            break
+        }
+    }
+    out
+}
+
+priv fn split_text(text: str, sep: str, max: i64, right: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    if sep.is_empty() {
+        for c: u32 in text.chars() {
+            parts.push(text_of([c]))
+        }
+        return parts
+    }
+    let occ: Vec<u64> = find_occurrences(text.clone(), sep.clone())
+    let take: u64 = if max < 0i64 || max.to_u64() >= occ.len() {
+        occ.len()
+    } else {
+        max.to_u64()
+    }
+    if right {
+        let first: u64 = occ.len() - take
+        let at: u64 = 0u64
+        for j in first..occ.len() {
+            let lo: u64 = occ[j]
+            parts.push(text[at..lo].clone())
+            at = lo + sep.len()
+        }
+        parts.push(text[at..text.len()].clone())
+    } else {
+        let at: u64 = 0u64
+        for j in 0..take {
+            let lo: u64 = occ[j]
+            parts.push(text[at..lo].clone())
+            at = lo + sep.len()
+        }
+        parts.push(text[at..text.len()].clone())
+    }
+    parts
+}
+
+priv fn str_split(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["max", "fields"], ["max", "no-empty", "right", "quiet", "fields", "allow-empty"], [("m", "max"), ("n", "no-empty"), ("r", "right"), ("q", "quiet"), ("f", "fields")])
+    if o.words.is_empty() {
+        return unsupported(io, "string split without a separator")
+    }
+    if o.opt("fields") is .Some(_) || o.has("allow-empty") {
+        return unsupported(io, "string split --fields")
+    }
+    let sep: str = o.words[0].clone()
+    let strs: Vec<str> = inputs(o.words.slice(1u64, o.words.len()), io)
+    let max: i64 = o.int("max", -1i64)
+    if max == 0i64 {
+        return 1i32
+    }
+    let quiet: bool = o.has("quiet")
+    let out: str = ""
+    let performed: bool = false
+    for line in strs {
+        let parts: Vec<str> = split_text(line.clone(), sep.clone(), max, o.has("right"))
+        if parts.len() > 1u64 {
+            performed = true
+        }
+        for part in parts {
+            if o.has("no-empty") && part.is_empty() {
+                continue
+            }
+            if !quiet {
+                out.push(part)
+                out.push("\n")
+            }
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if performed { 0i32 } else { 1i32 }
+}
+
+priv fn str_join(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["no-empty", "quiet"], [("n", "no-empty"), ("q", "quiet")])
+    if o.words.is_empty() {
+        return unsupported(io, "string join without a separator")
+    }
+    let sep: str = o.words[0].clone()
+    let values: Vec<str> = inputs(o.words.slice(1u64, o.words.len()), io)
+    let kept: Vec<str> = []
+    for v in values {
+        if o.has("no-empty") && v.is_empty() {
+            continue
+        }
+        kept.push(v.clone())
+    }
+    if !o.has("quiet") {
+        if kept.len() >= 2u64 {
+            shell.eval.write_stream(io.stdout, "${std.text.join(kept.clone(), sep)}\n")
+        } else if kept.len() == 1u64 {
+            shell.eval.write_stream(io.stdout, "${kept[0].clone()}\n")
+        }
+    }
+    if kept.len() >= 2u64 { 0i32 } else { 1i32 }
+}
+
+priv fn trim_text(text: str, left: bool, right: bool, chars: Option<str>) -> (str, bool) {
+    let cs: Vec<u32> = units(text.clone())
+    let in_set: Option<Vec<u32>> = match chars {
+        .Some(c) => .Some(units(c)),
+        .None => .None,
+    }
+    let a: u64 = 0u64
+    let b: u64 = cs.len()
+    let changed: bool = false
+    while a < b && trim_member(cs[a], in_set.clone()) {
+        a += 1u64
+        changed = true
+    }
+    while b > a && trim_member(cs[b - 1u64], in_set.clone()) {
+        b -= 1u64
+        changed = true
+    }
+    if !left && !right {
+        (text_of(cs.slice(a, b)), changed)
+    } else if left && right {
+        (text_of(cs.slice(a, b)), changed)
+    } else if left {
+        let prefix: u64 = 0u64
+        let e: u64 = cs.len()
+        let end: u64 = e
+        while prefix < e && trim_member(cs[prefix], in_set.clone()) {
+            prefix += 1u64
+        }
+        (text_of(cs.slice(prefix, end)), prefix > 0u64)
+    } else {
+        let end: u64 = cs.len()
+        while end > 0u64 && trim_member(cs[end - 1u64], in_set.clone()) {
+            end -= 1u64
+        }
+        (text_of(cs.slice(0u64, end)), end < cs.len())
+    }
+}
+
+priv fn trim_member(c: u32, set: Option<Vec<u32>>) -> bool {
+    match set {
+        .Some(chars) => {
+            for x in chars {
+                if x == c {
+                    return true
+                }
+            }
+            false
+        }
+        .None => c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32,
+    }
+}
+
+priv fn str_trim(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["chars"], ["left", "right", "chars", "quiet"], [("l", "left"), ("r", "right"), ("c", "chars"), ("q", "quiet")])
+    let chars: Option<str> = o.opt("chars")
+    let quiet: bool = o.has("quiet")
+    let out: str = ""
+    let any: bool = false
+    for line in inputs(o.words.clone(), io) {
+        let (trimmed, changed) = trim_text(line, o.has("left"), o.has("right"), chars.clone())
+        if changed {
+            any = true
+        }
+        if !quiet {
+            out.push(trimmed)
+            out.push("\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn str_repeat(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["count", "max"], ["count", "max", "no-newline", "quiet"], [("n", "count"), ("m", "max"), ("N", "no-newline"), ("q", "quiet")])
+    let count: i64 = o.int("count", 0i64)
+    let max: i64 = o.int("max", -1i64)
+    let quiet: bool = o.has("quiet")
+    let out: str = ""
+    let any: bool = false
+    for line in inputs(o.words.clone(), io) {
+        let base: u64 = char_len(line.clone())
+        let mut_target: i64 = if o.opt("count") is .Some(_) {
+            count * base.to_i64()
+        } else if max >= 0i64 {
+            max
+        } else {
+            0i64
+        }
+        if max >= 0i64 && max < mut_target {
+            mut_target = max
+        }
+        if mut_target < 0i64 {
+            mut_target = 0i64
+        }
+        let target: u64 = mut_target.to_u64()
+        let built: str = ""
+        let cs: Vec<u32> = units(line.clone())
+        if cs.len() > 0u64 {
+            let k: u64 = 0u64
+            while k < target {
+                built.push(line.clone())
+                k += base
+            }
+        }
+        let final_text: str = if char_len(built.clone()) > target { text_of(units(built).slice(0u64, target)) } else { built }
+        if !final_text.is_empty() {
+            any = true
+        }
+        if !quiet {
+            if !final_text.is_empty() {
+                out.push(final_text)
+                if !o.has("no-newline") {
+                    out.push("\n")
+                }
+            }
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn str_pad(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["width", "char"], ["right", "char", "width", "quiet"], [("r", "right"), ("c", "char"), ("w", "width"), ("q", "quiet")])
+    let width: i64 = o.int("width", 0i64)
+    let pad: str = o.value("char", " ")
+    let ins: Vec<str> = inputs(o.words.clone(), io)
+    let target: i64 = width
+    for line in ins.clone() {
+        let n: i64 = char_len(line).to_i64()
+        if n > target {
+            target = n
+        }
+    }
+    let quiet: bool = o.has("quiet")
+    let out: str = ""
+    let any: bool = false
+    for line in ins {
+        let n: i64 = char_len(line.clone()).to_i64()
+        let missing: u64 = if target > n { (target - n).to_u64() } else { 0u64 }
+        let padding: str = ""
+        for _k in 0..missing {
+            padding.push(pad.clone())
+        }
+        let final_text: str = if o.has("right") { "${line}${padding}" } else { "${padding}${line}" }
+        if !final_text.is_empty() {
+            any = true
+        }
+        if !quiet {
+            out.push(final_text)
+            out.push("\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn safe_byte(b: u8) -> bool {
+    if b >= 65u8 && b <= 90u8 {
+        return true
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return true
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return true
+    }
+    match b {
+        95u8 => true, 45u8 => true, 46u8 => true, 47u8 => true, 58u8 => true, 61u8 => true, 43u8 => true, 44u8 => true, 64u8 => true, 37u8 => true, 94u8 => true,
+        _ => false,
+    }
+}
+
+priv fn escape_text(text: str, no_quote: bool) -> str {
+    if no_quote {
+        let out: str = ""
+        for c: u32 in text.chars() {
+            let b: u8 = if c < 128u32 { c.to_u8() } else { 0u8 }
+            if b != 0u8 && safe_byte(b) {
+                std.text.push_scalar(mut out, c)
+            } else {
+                out.push("\\")
+                std.text.push_scalar(mut out, c)
+            }
+        }
+        return out
+    }
+    if text.is_empty() {
+        return "''"
+    }
+    let has_quote: bool = false
+    let has_other: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !safe_byte(b) {
+            if b == 39u8 || b == 92u8 {
+                has_quote = true
+            } else {
+                has_other = true
+            }
+        }
+    }
+    if !has_quote && !has_other {
+        return text.clone()
+    }
+    if has_quote {
+        let out: str = ""
+        for i in 0..text.len() {
+            let b: u8 = text.byte(i)
+            if b == 32u8 || b == 39u8 || b == 92u8 {
+                out.push("\\")
+            }
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+        return out
+    }
+    "'${text}'"
+}
+
+priv fn str_escape(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, ["style"], ["no-quoted", "style", "quiet"], [("n", "no-quoted"), ("q", "quiet")])
+    let style: str = o.value("style", "script")
+    if style != "script" {
+        return unsupported(io, "string escape --style=${style}")
+    }
+    let quiet: bool = o.has("quiet")
+    let ins: Vec<str> = inputs(o.words.clone(), io)
+    let out: str = ""
+    for line in ins.clone() {
+        if !quiet {
+            out.push(escape_text(line, o.has("no-quoted")))
+            out.push("\n")
+        }
+    }
+    if !quiet {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if ins.len() > 0u64 { 0i32 } else { 1i32 }
+}
+
+priv fn str_collect(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["allow-empty", "no-trim-newlines", "quiet"], [("a", "allow-empty"), ("N", "no-trim-newlines"), ("q", "quiet")])
+    let text: str = if !o.words.is_empty() {
+        std.text.join(o.words.clone(), "\n")
+    } else {
+        let bytes: Vec<u8> = shell.job.read_fd(io.stdin)
+        std.text.from_utf8_lossy(bytes.view_of())
+    }
+    let trimmed: str = if o.has("no-trim-newlines") {
+        text.clone()
+    } else {
+        let end: u64 = text.len()
+        while end > 0u64 && text.byte(end - 1u64) == 10u8 {
+            end -= 1u64
+        }
+        text[0u64..end].clone()
+    }
+    if !o.has("quiet") {
+        shell.eval.write_stream(io.stdout, trimmed.clone())
+    }
+    if !trimmed.is_empty() || o.has("allow-empty") { 0i32 } else { 1i32 }
+}
+
+// ---------------------------------------------------------------------------
+
+priv fn str_replace(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["all", "filter", "ignore-case", "regex", "quiet"], [("a", "all"), ("f", "filter"), ("i", "ignore-case"), ("r", "regex"), ("q", "quiet")])
+    if o.words.len() < 2u64 {
+        return unsupported(io, "string replace without PATTERN and REPLACEMENT")
+    }
+    let pattern: str = o.words[0].clone()
+    let repl: str = o.words[1].clone()
+    let ins: Vec<str> = inputs(o.words.slice(2u64, o.words.len()), io)
+    let regex_opt: Option<regex.Matcher> = if o.has("regex") {
+        let made: Option<regex.Matcher> = shell.builtins_text_math.compile_regex(pattern.clone(), o.has("ignore-case"))
+        if made.is_none() {
+            return shell.builtins_text_math.regex_unsupported(io)
+        }
+        made
+    } else {
+        .None
+    }
+    let any: bool = false
+    let out: str = ""
+    for line in ins {
+        let result: (str, u64) = match regex_opt {
+            .Some(m) => shell.builtins_text_math.replace_regex(line.clone(), m.clone(), repl.clone(), o.has("all")),
+            .None => shell.builtins_text_math.replace_literal(line.clone(), pattern.clone(), repl.clone(), o.has("all"), o.has("ignore-case")),
+        }
+        let text: str = result.0.clone()
+        let count: u64 = result.1
+        if count > 0u64 {
+            any = true
+        }
+        if o.has("filter") && count == 0u64 {
+            continue
+        }
+        if !o.has("quiet") {
+            out.push(text)
+            out.push("\n")
+        }
+    }
+    if !o.has("quiet") {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+/// Fish wildcard matching for `switch` cases: `*` and `?`, the whole text.
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    wild_match(units(pattern), units(text), 0u64, 0u64)
+}
+
+priv fn wild_match(pat: Vec<u32>, text: Vec<u32>, pi: u64, ti: u64) -> bool {
+    let i: u64 = pi
+    let j: u64 = ti
+    while i < pat.len() {
+        let c: u32 = pat[i]
+        if c == '*' {
+            while i < pat.len() && pat[i] == '*' {
+                i += 1u64
+            }
+            if i >= pat.len() {
+                return true
+            }
+            let k: u64 = j
+            loop {
+                if wild_match(pat.clone(), text.clone(), i, k) {
+                    return true
+                }
+                if k >= text.len() {
+                    return false
+                }
+                k += 1u64
+            }
+        }
+        if c == '?' {
+            if j >= text.len() {
+                return false
+            }
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        if j >= text.len() || text[j] != c {
+            return false
+        }
+        i += 1u64
+        j += 1u64
+    }
+    j == text.len()
+}
+
+priv fn push_span(out_ref: str, hay: str, sp: regex.Span, index: bool) -> str {
+    let out: str = out_ref.clone()
+    if index {
+        let start: u64 = chars_before(hay.clone(), sp.lo) + 1u64
+        let len: u64 = chars_before(hay.clone(), sp.hi) - chars_before(hay.clone(), sp.lo)
+        out.push("${start} ${len}\n")
+    } else {
+        out.push(hay[sp.lo..sp.hi].clone())
+        out.push("\n")
+    }
+    out
+}
+
+/// Fish prints the full match, then every matched capture group, unless
+/// `groups-only` skips the full match.
+priv fn print_match(cap: regex.Captures, hay: str, o: Opts, out_ref: str) -> str {
+    let out: str = out_ref.clone()
+    let index: bool = o.has("index")
+    if !o.has("groups-only") {
+        if o.has("entire") {
+            if index {
+                let n: u64 = char_len(hay.clone())
+                out.push("1 ${n}\n")
+            } else {
+                out.push(hay.clone())
+                out.push("\n")
+            }
+        } else {
+            match cap.get(0u64) {
+                .Some(sp) => out = push_span(out, hay.clone(), sp, index),
+                .None => (),
+            }
+        }
+    }
+    let n: u64 = cap.len()
+    for idx in 1u64..n {
+        match cap.get(idx) {
+            .Some(sp) => out = push_span(out, hay.clone(), sp, index),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn str_match(rest: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let o: Opts = parse_opts(rest, [], ["all", "entire", "ignore-case", "groups-only", "regex", "index", "quiet", "invert"], [("a", "all"), ("e", "entire"), ("i", "ignore-case"), ("g", "groups-only"), ("r", "regex"), ("n", "index"), ("q", "quiet"), ("v", "invert")])
+    if o.words.is_empty() {
+        return unsupported(io, "string match without a pattern")
+    }
+    let pattern: str = o.words[0].clone()
+    let ins: Vec<str> = inputs(o.words.slice(1u64, o.words.len()), io)
+    let regex_opt: Option<regex.Matcher> = if o.has("regex") {
+        let made: Option<regex.Matcher> = shell.builtins_text_math.compile_regex(pattern.clone(), o.has("ignore-case"))
+        if made.is_none() {
+            return shell.builtins_text_math.regex_unsupported(io)
+        }
+        made
+    } else {
+        .None
+    }
+    let any: bool = false
+    let out: str = ""
+    for line in ins {
+        match regex_opt {
+            .Some(m) => {
+                let caps: Vec<regex.Captures> = m.captures_all(line.clone())
+                if o.has("invert") {
+                    if caps.is_empty() {
+                        any = true
+                        if !o.has("quiet") {
+                            out.push(line.clone())
+                            out.push("\n")
+                        }
+                    }
+                    continue
+                }
+                if caps.is_empty() {
+                    continue
+                }
+                any = true
+                if !o.has("quiet") {
+                    if o.has("all") {
+                        for cap in caps {
+                            out = print_match(cap.clone(), line.clone(), o.duplicate(), out)
+                        }
+                    } else {
+                        out = print_match(caps[0].clone(), line.clone(), o.duplicate(), out)
+                    }
+                }
+            }
+            .None => {
+                let mut_pat: str = shell.builtins_text_math.lower_for_find(pattern.clone(), o.has("ignore-case"))
+                let mut_line: str = shell.builtins_text_math.lower_for_find(line.clone(), o.has("ignore-case"))
+                let hit: bool = wild_match(units(mut_pat), units(mut_line), 0u64, 0u64)
+                let show: bool = if o.has("invert") { !hit } else { hit }
+                if show {
+                    any = true
+                    if !o.has("quiet") {
+                        if o.has("index") && !o.has("invert") {
+                            out.push("1 ${char_len(line.clone())}\n")
+                        } else {
+                            out.push(line.clone())
+                            out.push("\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !o.has("quiet") {
+        shell.eval.write_stream(io.stdout, out)
+    }
+    if any { 0i32 } else { 1i32 }
+}
+
+priv fn Opts.duplicate(o: Opts) -> Opts {
+    Opts { flags: o.flags.clone(), vals: o.vals.clone(), words: o.words.clone() }
+}
+

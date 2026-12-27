@@ -1,0 +1,339 @@
+/// Behavior tests for `shell.builtins_text`. Every expected string was checked
+/// with `fish --no-config -c` first; the conformance text group covers the rest.
+namespace shell.builtins_text_tests
+
+priv fn memfd_text(fd: i32) -> str needs { shell.job.JobSys } {
+    let _ = shell.job.seek_fd(fd, 0i64)
+    let bytes: Vec<u8> = shell.job.read_fd(fd)
+    let _ = shell.job.close_fd(fd)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Run a script with captured streams and optional stdin text:
+/// returns `(status, stdout, stderr)`.
+priv fn run_script_in(script: str, input: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let in_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(in_fd) = in_made else { return (2i32, "", "") }
+    if !input.is_empty() {
+        let bytes: Vec<u8> = std.bytes.of_str(input.clone())
+        let _ = shell.job.write_fd(in_fd, bytes.view_of())
+    }
+    let _ = shell.job.seek_fd(in_fd, 0i64)
+    let out_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(out_fd) = out_made else { return (2i32, "", "") }
+    let err_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(err_fd) = err_made else { return (2i32, "", "") }
+    let parsed: lang.Parsed = lang.parse(script)
+    let sh: shell.Shell = shell.Shell.new()
+    let io: shell.Io = shell.Io { stdin: in_fd, stdout: out_fd, stderr: err_fd }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    let out: str = memfd_text(out_fd)
+    let err: str = memfd_text(err_fd)
+    let _ = shell.job.close_fd(in_fd)
+    (status, out, err)
+}
+
+priv fn run_script(script: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    run_script_in(script, "")
+}
+
+test "string length, sub and case" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("string length 'a b c'")
+        assert s1 == 0i32
+        assert out1 == "5\n"
+        let (s2, out2, _e2) = run_script("string length ''")
+        assert s2 == 1i32
+        assert out2 == "0\n"
+        let (s3, out3, _e3) = run_script("string sub -e 3 abcdef")
+        assert s3 == 0i32
+        assert out3 == "abc\n"
+        let (s4, out4, _e4) = run_script("string sub -s -2 abcdef")
+        assert s4 == 0i32
+        assert out4 == "ef\n"
+        let (s5, out5, _e5) = run_script("string sub -s 2 -e 4 abcdef")
+        assert s5 == 0i32
+        assert out5 == "bcd\n"
+        let (s6, out6, _e6) = run_script("string sub -s 100 abcdef")
+        assert s6 == 0i32
+        assert out6 == "\n"
+        let (s7, _o7, e7) = run_script("string sub -s 0 abc")
+        assert s7 == 2i32
+        assert !e7.is_empty()
+        let (s8, out8, _e8) = run_script("string upper 'Hello World'")
+        assert s8 == 0i32
+        assert out8 == "HELLO WORLD\n"
+        let (s9, out9, _e9) = run_script("string lower 'Hello World'")
+        assert out9 == "hello world\n"
+        let (s10, out10, _e10) = run_script("string upper ''")
+        assert s10 == 1i32
+        assert out10 == "\n"
+    }
+}
+
+test "string split and join statuses" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("string split ',' 'a,b,c'")
+        assert s1 == 0i32
+        assert out1 == "a\nb\nc\n"
+        let (s2, out2, _e2) = run_script("string split -n ',' ',a,,b,'")
+        assert s2 == 0i32
+        assert out2 == "a\nb\n"
+        let (s3, out3, _e3) = run_script("string split ',' abc")
+        assert s3 == 1i32
+        assert out3 == "abc\n"
+        let (s4, out4, _e4) = run_script("string split -m 1 ',' 'a,b,c'")
+        assert out4 == "a\nb,c\n"
+        let (s5, out5, _e5) = run_script("string split -m 1 -r ',' 'a,b,c'")
+        assert out5 == "a,b\nc\n"
+        let (s6, out6, _e6) = run_script("string join ':' a b c")
+        assert s6 == 0i32
+        assert out6 == "a:b:c\n"
+        let (s7, out7, _e7) = run_script("string join ',' a")
+        assert s7 == 1i32
+        assert out7 == "a\n"
+        let (s8, out8, _e8) = run_script("string join -n ':' a '' b")
+        assert s8 == 0i32
+        assert out8 == "a:b\n"
+        let (s9, _o9, e9) = run_script("string split -f 1 ',' 'a,b'")
+        assert s9 == 2i32
+        assert !e9.is_empty()
+    }
+}
+
+test "string replace literal, regex and templates" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("string replace a A banana")
+        assert s1 == 0i32
+        assert out1 == "bAnana\n"
+        let (s2, out2, _e2) = run_script("string replace -a a A banana")
+        assert out2 == "bAnAnA\n"
+        let (s3, out3, _e3) = run_script("string replace --all a A banana")
+        assert out3 == "bAnAnA\n"
+        let (s4, out4, _e4) = run_script("string replace -r 'a' 'A' banana")
+        assert s4 == 0i32
+        assert out4 == "bAnana\n"
+        let (s5, out5, _e5) = run_script("string replace -a -r 'a' 'A' banana")
+        assert out5 == "bAnAnA\n"
+        let (s6, out6, _e6) = run_script("string replace -r '(a)(n)' '$$2$$1' banana")
+        assert out6 == "bnaana\n"
+        let (s7, out7, _e7) = run_script("string replace -r '(?<x>a)' '[$$x]' banana")
+        assert out7 == "b[a]nana\n"
+        let (s8, out8, _e8) = run_script("string replace -r 'a' '\\t' banana")
+        assert out8 == "b\tnana\n"
+        let (s9, out9, _e9) = run_script("string replace a A xyz")
+        assert s9 == 1i32
+        assert out9 == "xyz\n"
+        let (s10, out10, _e10) = run_script("string replace -r 'z' 'A' banana")
+        assert s10 == 1i32
+        assert out10 == "banana\n"
+    }
+}
+
+test "string match literal, regex, groups and index" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("string match 'b*' banana")
+        assert s1 == 0i32
+        assert out1 == "banana\n"
+        let (s2, _o2, _e2) = run_script("string match 'an' banana")
+        assert s2 == 1i32
+        let (s3, out3, _e3) = run_script("string match -v 'z*' abc")
+        assert s3 == 0i32
+        assert out3 == "abc\n"
+        let (s4, out4, _e4) = run_script("string match -r '^b' banana")
+        assert s4 == 0i32
+        assert out4 == "b\n"
+        let (s5, out5, _e5) = run_script("string match -r -g 'a' banana")
+        assert s5 == 0i32
+        assert out5 == ""
+        let (s6, out6, _e6) = run_script("string match -r -g '(a)(n)' nana")
+        assert out6 == "a\nn\n"
+        let (s7, out7, _e7) = run_script("string match -r -a -e 'a' banana")
+        assert out7 == "banana\nbanana\nbanana\n"
+        let (s8, out8, _e8) = run_script("string match -r -n 'a' banana")
+        assert out8 == "2 1\n"
+        let (s9, out9, _e9) = run_script("string match --regex '^b' banana")
+        assert out9 == "b\n"
+        let (s10, out10, _e10) = run_script("string match -r 'a$' banana")
+        assert out10 == "a\n"
+        let (s11, out11, _e11) = run_script("string match -r '(a)(n)' nana")
+        assert out11 == "an\na\nn\n"
+        let (s12, out12, _e12) = run_script("string match -r -e '(a)' banana")
+        assert out12 == "banana\na\n"
+        let (s13, _o13, e13) = run_script("string match -r '(?<=a)b' 'ab'")
+        assert s13 == 2i32
+        assert !e13.is_empty()
+    }
+}
+
+test "string trim, repeat, pad, escape and collect" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("string trim '  hi  '")
+        assert s1 == 0i32
+        assert out1 == "hi\n"
+        let (s2, out2, _e2) = run_script("string trim -l '  hi  '")
+        assert out2 == "hi  \n"
+        let (s3, out3, _e3) = run_script("string trim -r '  hi  '")
+        assert out3 == "  hi\n"
+        let (s4, out4, _e4) = run_script("string trim -c ab 'abhiab'")
+        assert out4 == "hi\n"
+        let (s5, out5, _e5) = run_script("string trim 'hi'")
+        assert s5 == 1i32
+        assert out5 == "hi\n"
+        let (s6, out6, _e6) = run_script("string repeat -n 3 ab")
+        assert s6 == 0i32
+        assert out6 == "ababab\n"
+        let (s7, out7, _e7) = run_script("string repeat ab")
+        assert s7 == 1i32
+        assert out7 == ""
+        let (s8, out8, _e8) = run_script("string repeat -m 3 ab")
+        assert out8 == "aba\n"
+        let (s9, out9, _e9) = run_script("string repeat -n 2 -m 3 abc")
+        assert out9 == "abc\n"
+        let (s10, out10, _e10) = run_script("string pad -w 6 abc")
+        assert s10 == 0i32
+        assert out10 == "   abc\n"
+        let (s11, out11, _e11) = run_script("string pad -w 6 -c . abc")
+        assert out11 == "...abc\n"
+        let (s12, out12, _e12) = run_script("string pad -w 6 -r abc")
+        assert out12 == "abc   \n"
+        let (s13, out13, _e13) = run_script("string escape 'a b'")
+        assert out13 == "'a b'\n"
+        let (s14, out14, _e14) = run_script("string escape \"it's\"")
+        assert out14 == "it\\'s\n"
+        let (s15, out15, _e15) = run_script_in("printf 'a\\nb\\n' | string collect", "")
+        assert s15 == 0i32
+        assert out15 == "a\nb"
+        let (s16, out16, _e16) = run_script_in("string collect", "")
+        assert s16 == 1i32
+        assert out16 == ""
+    }
+}
+
+test "math operators, scale and functions" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("math 2 + 3")
+        assert s1 == 0i32
+        assert out1 == "5\n"
+        let (s2, out2, _e2) = run_script("math '2 * 3'")
+        assert out2 == "6\n"
+        let (s3, out3, _e3) = run_script("math '2 + 3 * 4'")
+        assert out3 == "14\n"
+        let (s4, out4, _e4) = run_script("math '2 ^ 3 ^ 2'")
+        assert out4 == "512\n"
+        let (s5, out5, _e5) = run_script("math '-2^2'")
+        assert out5 == "4\n"
+        let (s6, out6, _e6) = run_script("math '10 % 3'")
+        assert out6 == "1\n"
+        let (s7, out7, _e7) = run_script("math '-7 % 3'")
+        assert out7 == "-1\n"
+        let (s8, out8, _e8) = run_script("math 7 / 2")
+        assert out8 == "3.5\n"
+        let (s9, out9, _e9) = run_script("math -s 0 7 / 2")
+        assert out9 == "3\n"
+        let (s10, out10, _e10) = run_script("math -s 0 '-7 / 2'")
+        assert out10 == "-3\n"
+        let (s11, out11, _e11) = run_script("math -s 2 '1 / 3'")
+        assert out11 == "0.33\n"
+        let (s12, out12, _e12) = run_script("math '100 / 6'")
+        assert out12 == "16.666667\n"
+        let (s13, out13, _e13) = run_script("math 'sqrt(9)'")
+        assert out13 == "3\n"
+        let (s14, out14, _e14) = run_script("math 'max(2, 7)'")
+        assert out14 == "7\n"
+        let (s15, out15, _e15) = run_script("math 'min(5, 3)'")
+        assert out15 == "3\n"
+        let (s16, out16, _e16) = run_script("math 'abs(-4)'")
+        assert out16 == "4\n"
+        let (s17, out17, _e17) = run_script("math 'floor(2.9)'")
+        assert out17 == "2\n"
+        let (s18, out18, _e18) = run_script("math 'ceil(2.1)'")
+        assert out18 == "3\n"
+        let (s19, out19, _e19) = run_script("math '2 ^ 10'")
+        assert out19 == "1024\n"
+        let (s20, _o20, e20) = run_script("math '1 / 0'")
+        assert s20 == 1i32
+        assert !e20.is_empty()
+        let (s21, _o21, e21) = run_script("math 'sqrt(-1)'")
+        assert s21 == 1i32
+        assert !e21.is_empty()
+        let (s22, _o22, e22) = run_script("math -s 16 '1/3'")
+        assert s22 == 2i32
+        assert !e22.is_empty()
+        let (s23, out23, _e23) = run_script("math -s max '1/3'")
+        assert out23 == "0.333333333333333\n"
+    }
+}
+
+test "path basename, dirname and extension" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("path basename /a/b/c.txt")
+        assert s1 == 0i32
+        assert out1 == "c.txt\n"
+        let (s2, out2, _e2) = run_script("path basename a/b/")
+        assert out2 == "b\n"
+        let (s3, out3, _e3) = run_script("path basename /")
+        assert s3 == 1i32
+        assert out3 == "/\n"
+        let (s4, out4, _e4) = run_script("path dirname /a/b/c.txt")
+        assert s4 == 0i32
+        assert out4 == "/a/b\n"
+        let (s5, out5, _e5) = run_script("path dirname a/b/c.txt")
+        assert out5 == "a/b\n"
+        let (s6, out6, _e6) = run_script("path dirname /")
+        assert s6 == 1i32
+        assert out6 == "/\n"
+        let (s7, out7, _e7) = run_script("path dirname a")
+        assert s7 == 0i32
+        assert out7 == ".\n"
+        let (s8, out8, _e8) = run_script("path extension /a/b/c.txt")
+        assert s8 == 0i32
+        assert out8 == ".txt\n"
+        let (s9, out9, _e9) = run_script("path extension a/b.tar.gz")
+        assert out9 == ".gz\n"
+        let (s10, out10, _e10) = run_script("path extension a")
+        assert s10 == 1i32
+        assert out10 == "\n"
+        let (s11, out11, _e11) = run_script("path extension a.")
+        assert s11 == 0i32
+        assert out11 == ".\n"
+    }
+}
+
+test "path normalize and resolve" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("path normalize /a/b/../c")
+        assert s1 == 0i32
+        assert out1 == "/a/c\n"
+        let (s2, out2, _e2) = run_script("path normalize ./a//b")
+        assert out2 == "a/b\n"
+        let (s3, out3, _e3) = run_script("path normalize /a//b/./c")
+        assert out3 == "/a/b/c\n"
+        let (s4, out4, _e4) = run_script("path normalize /a/b")
+        assert s4 == 1i32
+        assert out4 == "/a/b\n"
+        let (s5, out5, _e5) = run_script("path normalize a/../..")
+        assert out5 == "..\n"
+        let (s6, out6, _e6) = run_script("path resolve /tmp")
+        assert s6 == 0i32
+        assert out6 == "/tmp\n"
+        let cwd: str = shell.job.getcwd()
+        let (s7, out7, _e7) = run_script("path resolve .")
+        assert s7 == 0i32
+        assert out7 == "${cwd}\n"
+        let (s8, _o8, _e8) = run_script("path resolve ''")
+        assert s8 == 1i32
+        let nl: str = shell.builtins_text.nul_sep()
+        let (s9, out9, _e9) = run_script("path basename -Z /a/b /c/d")
+        assert s9 == 0i32
+        assert out9 == "b${nl}d${nl}"
+    }
+}
+
+test "text dispatch and path is a builtin" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        assert shell.builtins_core.is_builtin("path")
+        assert shell.builtins_core.is_builtin("string")
+        assert !shell.builtins_text.run(["nope"], shell.Io { stdin: 0i32, stdout: 0i32, stderr: 0i32 }).is_some()
+    }
+}
