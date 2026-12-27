@@ -217,42 +217,64 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
   pub fn pick(d: Decision, i: u64) -> Option<str>              // 0 d.text, 1 d.raw
   ```
 
-  `decide` is pure: `core.analyze(raw, index)`, then `lang.parse`. `Ask` when
-  `warnings` is non-empty or the parse of `text` has errors or is incomplete;
-  `Keep` when `text == raw`; otherwise `Apply`. `Analysis.review` means
-  boundary candidates exist, not "prompt": a clean multi-row repair applies
-  without asking. `choices` and `pick` only serve an `Ask`. This policy
+  `decide` is pure: `core.analyze(raw, index)`, then `lang.parse`. `Decision`
+  copies `raw`, `text`, `warnings` and `candidates` straight from the analysis.
+  `Ask` when `warnings` is non-empty or the parse of `text` has errors or is
+  incomplete; `Keep` when `text == raw`; otherwise `Apply`. `Analysis.review`
+  means boundary candidates exist, not "prompt": a clean multi-row repair
+  applies without asking. `choices` and `pick` only serve an `Ask`. This policy
   intentionally differs from `core.analyze`'s "requires review" comment:
   `review` still marks candidate boundaries for the choice UI, but the parser
   gate decides auto-apply, and no paste path ever executes a command.
+  `core/repair.blood`'s header and `tools/paste-gauntlet.py` still describe the
+  old review rule; leave them alone and let the docs card fix the prose.
 
   `index_from` returns `shell.builtin_names()`, every `sh.functions` key, every
   `sh.abbrs` name, and the file names listed from each `path` directory (a
-  failed listing is skipped). `command_index` splits `PATH` on `:` and calls
-  `index_from`. `shell.builtin_names()` returns every name `shell.run_builtin`
-  accepts.
+  failed listing is skipped). `command_index` reads `shell.Shell.get(sh, "PATH")`
+  (else `std.sys.Env.var("PATH")`), takes the first non-empty value, splits on
+  `:` and calls `index_from`. `shell.builtin_names() -> Vec<str>` returns a
+  literal list in `shell/state.blood` of every name `shell.builtins_core.run`,
+  `shell.builtins_text.run` and `shell.helpers.run` accept; adding a builtin
+  updates that list. Tests assert `history`, `abbr`, `dirs`, `set`, `string`,
+  `math`, `path` and `echo` are present.
 
-  `Editor.replace_range(from, to, text) -> bool` records one
+  `Editor.replace_range(from, to, text) -> bool` returns false and changes
+  nothing when `from > to`, `to > text.len()`, or either offset is not a char
+  boundary; `from == to` is a valid insertion. Otherwise it records one
   `Edit { at: from, removed: old, inserted: text }`, puts the cursor at
-  `from + text.len()`, closes the undo group, and returns false for an invalid
-  range. `pick` indexes `choices` (0 = `d.text`, 1 = `d.raw`); the review keys
-  `1` and `2` call `pick(0)` and `pick(1)`.
+  `from + text.len()`, clears redo/goal/yank/kill adjacency, closes the undo
+  group, and returns true. `pick` indexes `choices` (0 = `d.text`, 1 = `d.raw`);
+  the review keys `1` and `2` call `pick(0)` and `pick(1)`.
 
-  Steps: add `Dep { name: "core" }` to `package.blood`; repl detects the
-  bracketed-paste frame and calls `decide`; insert the
-  raw bytes; on `Apply` call `replace_range` over the inserted range; on `Ask`
-  keep the raw bytes and set a pending decision. No paste path executes a
-  command. Enter with a pending choice opens `1 repair  2 keep` and does not
-  execute; `1` and `2` pick, any other key cancels to raw. The raw insert is
-  undo step A and the repair is undo step B, so one undo restores the raw paste
-  and a second removes it.
+  Steps: add `Dep { name: "core" }` to `package.blood`. The `repl` card may
+  already deliver a paste event; otherwise this card adds bracketed-paste
+  enabling (`\e[?2004h` on entry, `\e[?2004l` on exit) and turns
+  `\e[200~...\e[201~` into one raw paste event in `app/repl.blood`. Then:
+  checkpoint the editor, insert the raw bytes; on `Apply` call `replace_range`
+  over the inserted range; on `Ask` keep the raw bytes and set a pending
+  decision. No paste path executes a command. Enter with a pending choice opens
+  `1 repair  2 keep` and does not execute; `1` calls `pick(0)` and
+  `replace_range(pasted_from, pasted_from + raw.len(), picked)`, `2` calls
+  `pick(1)` and leaves the buffer alone, any other key cancels to raw, and any
+  edit or cursor move clears the pending decision. The raw insert is undo step A
+  and the repair is undo step B, so one undo restores the raw paste and a second
+  removes it.
 
-  Tests: read all eight fixtures; `fx-cc-truncated` is `Ask` with exact raw bytes;
-  the other seven are `Apply` (`fx-ls` → `ls x.md`, `fx-two-cmds` → two newline
-  rows, `fx-cx-hard-80` and `fx-oc-80` → one joined command, `fx-cc-live`,
-  `fx-cx-live` and `fx-oc-live` → three newline rows). Add `Keep` for `echo hi`,
-  `Ask` when `lang.parse` rejects the suggestion, and `index_from` over one temp
-  directory plus a function name and abbreviation.
+  Tests: read all eight fixtures through `std.sys.Fs.read_text` from the
+  workspace root; pass the index `["cd", "git", "ls", "printf", "pwd"]` to
+  `decide`. For `Apply`, `d.text` equals the matching `EXPECTATIONS` string in
+  `tools/paste-gauntlet.py` (`fx-ls` → `ls x.md`, `fx-two-cmds` →
+  `cd /tmp\ngit clone https://example.com/x.git`, `fx-cx-hard-80` and
+  `fx-oc-80` the joined command, `fx-cc-live`, `fx-cx-live` and `fx-oc-live`
+  the three newline rows) and `d.raw` equals the fixture bytes.
+  `fx-cc-truncated` is `Ask` with exact raw bytes. Add `Keep` for `echo hi`,
+  `Ask` when `lang.parse` rejects the suggestion, `choices`/`pick` including an
+  out-of-range index, `index_from` over one temp directory plus a function name
+  and abbreviation (same result contains `builtin_names` samples), and
+  `replace_range` undo: `abcd` with [1, 3) replaced by `XY` takes one undo back
+  to `abcd` at cursor 1; a paste sequence (checkpoint, insert raw, replace)
+  takes one undo to raw and a second to the pre-paste buffer.
 
   RED: `blood test -k app.paste` refuses with no matching tests before the files
   exist. Check: `blood test -k app.paste`, `blood check`, full `blood test`.
