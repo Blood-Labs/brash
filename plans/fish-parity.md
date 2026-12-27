@@ -197,7 +197,7 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
 - [ ] **`highlight`** Files: `app/highlight.blood` and its tests. Colors from `fish_color_*`; unknown commands use the error color; valid paths are underlined. Check: `--case highlight`. Commit `feat(app): add syntax highlighting`.
 - [ ] **`abbr`** Files: `shell/abbr.blood` and its tests. `abbr` with `-a`, `--add`, `--erase`, `--show`, `--query`, `--position`, `--set-cursor`, `--regex`, `--function`; expands on Space, `;` and Enter in command position; index in `RadixMap`. Check: `--case abbr`. Commit `feat(shell): add abbreviations`.
 - [ ] **`prompt`** Files: `app/prompt.blood` and its tests. Runs a user `fish_prompt` when defined; otherwise draws the built-in one matching the current screen: vi mode, user, host, short path, git branch, nonzero status. The branch comes from `.git/HEAD`, with no process started. Check: `--case prompt`. Commit `feat(app): add prompt`.
-- [ ] **`paste`** Files: `app/paste.blood`, `app/paste_tests.blood`; add `app.editor.Editor.replace_range` in `app/editor.blood`, `shell.builtin_names` in `shell/state.blood`, and the paste events in `app/repl.blood`. Bracketed paste only. The eight `fixtures/paste/*.txt` files are read, never edited.
+- [ ] **`paste`** Files: `app/paste.blood`, `app/paste_tests.blood`; add `app.editor.Editor.replace_range` in `app/editor.blood`, `shell.builtin_names` in `shell/state.blood`, `Dep { name: "core" }` in `package.blood`, and the paste events in `app/repl.blood`. Bracketed paste only. The eight `fixtures/paste/*.txt` files are read, never edited.
 
   ```blood
   namespace app.paste
@@ -217,9 +217,9 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
   pub fn pick(d: Decision, i: u64) -> Option<str>              // 0 d.text, 1 d.raw
   ```
 
-  `decide` is pure: `core.analyze(raw, index)`, then `lang.parse`. `Keep` when
-  `text == raw`; `Apply` when `warnings` is empty, `text != raw`, and the parse
-  has no errors and is not incomplete; `Ask` otherwise. `Analysis.review` means
+  `decide` is pure: `core.analyze(raw, index)`, then `lang.parse`. `Ask` when
+  `warnings` is non-empty or the parse of `text` has errors or is incomplete;
+  `Keep` when `text == raw`; otherwise `Apply`. `Analysis.review` means
   boundary candidates exist, not "prompt": a clean multi-row repair applies
   without asking. `choices` and `pick` only serve an `Ask`. This policy
   intentionally differs from `core.analyze`'s "requires review" comment:
@@ -235,9 +235,11 @@ Done-checks include `blood check` and exit 0 unless stated. All commands are **u
   `Editor.replace_range(from, to, text) -> bool` records one
   `Edit { at: from, removed: old, inserted: text }`, puts the cursor at
   `from + text.len()`, closes the undo group, and returns false for an invalid
-  range.
+  range. `pick` indexes `choices` (0 = `d.text`, 1 = `d.raw`); the review keys
+  `1` and `2` call `pick(0)` and `pick(1)`.
 
-  Steps: repl detects the bracketed-paste frame and calls `decide`; insert the
+  Steps: add `Dep { name: "core" }` to `package.blood`; repl detects the
+  bracketed-paste frame and calls `decide`; insert the
   raw bytes; on `Apply` call `replace_range` over the inserted range; on `Ask`
   keep the raw bytes and set a pending decision. No paste path executes a
   command. Enter with a pending choice opens `1 repair  2 keep` and does not
@@ -447,3 +449,4 @@ By hand, in a kitty window running `./brash`: accept a suggestion, expand an abb
 - 2026-12-26: `builtins-text` merged (`62664dd`). All four conformance groups pass together (flow 38, pipe 30, core 52, text 59), 1980/1980. Accepted the `builtins_text_math.blood` split and `regex` as a shell dep. Gaps recorded on the card line; unsupported flags refuse with exit 2 rather than silently ignoring.
 - 2026-12-26: `helpers` merged (`af02761`). Helpers group 21/21; all five groups 200/200 together depending on order, 1992/1992. Minimal `abbr`/`history`/`dirs` and the new `Shell.abbrs` field landed early to satisfy the group; the owning cards replace them. `PATH` now exports with `:` separators. Gaps on the card line.
 - 2026-12-26: `config-load` merged (`3bf5349`). Orchestrator re-ran: abbreviations 1208=1208, exported 123=123, zero unexplained names, fish config mtime unchanged, all five groups 200/200, 1999/1999. Accepted out-of-card fixes the real config forced (`abbr` legacy shape, long `set` flags, `status --is-interactive`, glob-depth guard). Privacy scan of new files found no config text, paths or hostnames. `bwrap` is a host prerequisite for the count-only script.
+- 2026-12-27: Kevin asked for automatic paste repair. The `paste` card now owns the policy: a warning-free suggestion that `lang.parse` accepts applies without asking; a warning or a rejected suggestion asks `1 repair  2 keep`. `core.analyze` and its review contract are unchanged; the parse gate lives in `app.paste`. The card adds `Editor.replace_range` for the atomic undo, `shell.builtin_names`, and `app/editor.blood` joins Shared wiring. Planned only, not started. `editor` is done on `fish-parity-editor` (`d60f168`, 51 focused tests, 2050/2050) and awaits merge, so its plan box stays unticked until the orchestrator merges it.
