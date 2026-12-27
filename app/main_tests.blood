@@ -44,9 +44,9 @@ test "--bogus is rejected" {
     assert dispatch(args) is .Reject
 }
 
-test "no arguments is rejected" {
+test "no arguments starts the interactive loop" {
     let args: Vec<str> = []
-    assert dispatch(args) is .Reject
+    assert dispatch(args) is .Interactive
 }
 
 test "-c without a value is rejected" {

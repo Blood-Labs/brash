@@ -1,0 +1,28 @@
+/// Behavior tests for `app.repl`'s pure Enter classifier. The type/tty parts
+/// are exercised by `tools/fish-pty.py --case basic`; these run everywhere.
+namespace app.repl_tests
+
+test "an empty line just asks for a new prompt" {
+    assert app.repl.enter_action("") is .Empty
+    assert app.repl.enter_action("   ") is .Empty
+}
+
+test "a complete command runs" {
+    assert app.repl.enter_action("echo hi") is .Run
+    assert app.repl.enter_action("echo 'a b'") is .Run
+    assert app.repl.enter_action("echo 'a\nb'") is .Run
+}
+
+test "an unclosed quote continues on the next line" {
+    assert app.repl.enter_action("echo 'open") is .Continue
+    assert app.repl.enter_action("echo \"open") is .Continue
+}
+
+test "a parse error refuses the line with fish's message" {
+    let action: app.repl.EnterAction = app.repl.enter_action("echo $?")
+    assert action is .Refuse { .. }
+    match action {
+        .Refuse { message } => assert !message.is_empty(),
+        _ => assert false,
+    }
+}

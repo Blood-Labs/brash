@@ -1,0 +1,478 @@
+/// `app.repl`: the interactive loop. It reads keys in raw mode, lets
+/// `app.editor` own the commandline, asks `app.render` for every row, and runs
+/// commands through `shell.eval` in cooked mode.
+///
+/// Fish 3.7 is the black-box specification. `./brash` with no arguments starts
+/// this loop; `-c` and script files stay non-interactive. Ctrl-C clears the
+/// line, Ctrl-D exits on an empty line, incomplete input continues on the next
+/// line, a resize repaints, and the terminal is restored on every structured
+/// exit. Empty at startup is not interactive (a file or `-c` argument).
+namespace app.repl
+
+/// What Enter does with the current commandline.
+pub enum EnterAction {
+    Empty,
+    Run,
+    Continue,
+    Refuse { message: str },
+}
+
+/// Classify Enter. Pure: `lang.parse` decides incomplete and refused input.
+pub fn enter_action(text: str) -> EnterAction {
+    if text.trim().is_empty() {
+        return .Empty
+    }
+    let parsed: lang.Parsed = lang.parse(text)
+    if parsed.incomplete {
+        return .Continue
+    }
+    if !parsed.errors.is_empty() {
+        return .Refuse { message: parsed.errors[0].message.clone() }
+    }
+    .Run
+}
+
+/// Run the interactive loop against descriptors 0, 1 and 2. Returns the exit
+/// status; the terminal is restored before returning.
+pub fn run(mut sh: shell.Shell) -> u8 needs { shell.job.JobSys, std.sys.Env, std.sys.Fs } {
+    let tty: bool = shell.job.isatty(0i32)
+    if tty {
+        let _ = shell.job.init(0i32)
+        let _ = shell.job.term_raw(0i32)
+    }
+    let code: u8 = session(mut sh, tty)
+    if tty {
+        let _ = shell.job.term_restore(0i32)
+    }
+    code
+}
+
+/// Per-chunk key results. `esc` carries a partially read CSI sequence into the
+/// next chunk.
+priv struct Keys {
+    pub submit: bool,
+    pub cancel: bool,
+    pub quit: bool,
+    pub changed: bool,
+    pub esc: i32,
+    pub refused: Option<str>,
+    pub rest: Vec<u8>,
+}
+
+priv fn keys_new(esc: i32) -> Keys {
+    Keys {
+        submit: false,
+        cancel: false,
+        quit: false,
+        changed: false,
+        esc,
+        refused: .None,
+        rest: [],
+    }
+}
+
+priv fn session(mut sh: shell.Shell, tty: bool) -> u8 needs { shell.job.JobSys, std.sys.Env, std.sys.Fs } {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    let painted: Option<app.render.Frame> = .None
+    let history: Vec<str> = []
+    let hist_pos: u64 = 0u64
+    let draft: str = ""
+    let esc: i32 = 0i32
+    let exit_code: u8 = 0u8
+    let pending: Vec<u8> = []
+    if tty {
+        let first: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+        show(.None, first.clone())
+        painted = .Some(first)
+    }
+    loop {
+        let chunk_vec: Vec<u8> = []
+        if !pending.is_empty() {
+            chunk_vec = pending.clone()
+            pending = []
+        } else {
+            let buf: [u8; 256] = [0u8; 256]
+            let n: i32 = shell.job.term_read(0i32, buf, 256u64)
+            if n < 0i32 {
+                if shell.job.interrupted() {
+                    let had_text: bool = !app.editor.Editor.text(ed).is_empty()
+                    if tty && had_text {
+                        write_text("^C\n")
+                    }
+                    ed = app.editor.Editor.new()
+                    hist_pos = history.len()
+                    if tty {
+                        if had_text {
+                            let fresh: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+                            show(.None, fresh.clone())
+                            painted = .Some(fresh)
+                        } else {
+                            repaint(mut painted, ed)
+                        }
+                    }
+                    continue
+                }
+                if tty && shell.job.resized() {
+                    repaint(mut painted, ed)
+                }
+                continue
+            }
+            if n == 0i32 {
+                if tty {
+                    write_text("\n")
+                }
+                exit_code = 0u8
+                break
+            }
+            chunk_vec.push_bytes(buf[0u64..n.to_u64()])
+        }
+        let chunk: [u8] = chunk_vec.view_of()
+        let keys: Keys = process_chunk(mut ed, chunk, history, mut hist_pos, mut draft, esc)
+        esc = keys.esc
+        if !keys.rest.is_empty() {
+            pending = keys.rest.clone()
+        }
+        if keys.quit {
+            if tty {
+                write_text("\n")
+            }
+            exit_code = 0u8
+            break
+        }
+        if keys.cancel {
+            let had_text: bool = !app.editor.Editor.text(ed).is_empty()
+            if tty && had_text {
+                write_text("^C\n")
+            }
+            ed = app.editor.Editor.new()
+            hist_pos = history.len()
+            if tty {
+                if had_text {
+                    let fresh: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+                    show(.None, fresh.clone())
+                    painted = .Some(fresh)
+                } else {
+                    repaint(mut painted, ed)
+                }
+            }
+            continue
+        }
+        match keys.refused {
+            .Some(message) => {
+                if tty {
+                    repaint(mut painted, ed)
+                    write_text("\n")
+                    write_text(message)
+                    write_text("\n")
+                }
+                ed = app.editor.Editor.new()
+                hist_pos = history.len()
+                if tty {
+                    let fresh: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+                    show(.None, fresh.clone())
+                    painted = .Some(fresh)
+                }
+                continue
+            }
+            .None => (),
+        }
+        if keys.submit {
+            if tty {
+                repaint(mut painted, ed)
+            }
+            let text: str = app.editor.Editor.text(ed)
+            if tty {
+                write_text("\n")
+            }
+            if text.trim().is_empty() {
+                ed = app.editor.Editor.new()
+                hist_pos = history.len()
+                if tty {
+                    let fresh: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+                    show(.None, fresh.clone())
+                    painted = .Some(fresh)
+                }
+                continue
+            }
+            let repeated: bool = !history.is_empty() && history[history.len() - 1u64] == text
+            if !repeated {
+                history.push(text.clone())
+            }
+            hist_pos = history.len()
+            draft = ""
+            if tty {
+                let _ = shell.job.term_restore(0i32)
+            }
+            let _ = run_command(mut sh, text.clone())
+            if tty {
+                let _ = shell.job.term_raw(0i32)
+            }
+            ed = app.editor.Editor.new()
+            painted = .None
+            if sh.flow is .Exit {
+                let code: i32 = sh.flow_status
+                exit_code = clamp_status(code)
+                break
+            }
+            if tty {
+                let fresh: app.render.Frame = app.render.frame(prompt_now(), "", 0u64)
+                show(.None, fresh.clone())
+                painted = .Some(fresh)
+            }
+            continue
+        }
+        if tty && keys.changed {
+            repaint(mut painted, ed)
+        }
+    }
+    exit_code
+}
+
+/// The terminal is back in canonical mode while a command owns it.
+priv fn run_command(mut sh: shell.Shell, text: str) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let parsed: lang.Parsed = lang.parse(text)
+    let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    if sh.flow is .Exit { sh.flow_status } else { status }
+}
+
+priv fn clamp_status(code: i32) -> u8 {
+    if code < 0i32 {
+        return 1u8
+    }
+    if code > 255i32 {
+        return 255u8
+    }
+    code.to_u8()
+}
+
+/// Keys after an Enter or cancel belong to the next prompt, exactly as fish
+/// queues them.
+priv fn rest_after(chunk: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if at < chunk.len() {
+        out.push_bytes(chunk[at..])
+    }
+    out
+}
+
+/// Read keys from a chunk. Escape sequences move the cursor or walk history;
+/// printable runs become one insert.
+priv fn process_chunk(
+    mut ed: app.editor.Editor,
+    chunk: [u8],
+    history: Vec<str>,
+    mut hist_pos: u64,
+    mut draft: str,
+    esc: i32,
+) -> Keys {
+    let keys: Keys = keys_new(esc)
+    let i: u64 = 0u64
+    while i < chunk.len() {
+        let b: u8 = chunk[i]
+        if keys.esc == 1i32 {
+            if b == 91u8 {
+                keys.esc = 2i32
+                i += 1u64
+                continue
+            }
+            keys.esc = 0i32
+            i += 1u64
+            continue
+        }
+        if keys.esc == 2i32 {
+            keys.esc = 0i32
+            keys.changed = true
+            if b == 65u8 {
+                history_up(mut ed, history, mut hist_pos, mut draft)
+            }
+            if b == 66u8 {
+                history_down(mut ed, history, mut hist_pos, mut draft)
+            }
+            if b == 67u8 {
+                let _ = app.editor.Editor.move_right(mut ed)
+            }
+            if b == 68u8 {
+                let _ = app.editor.Editor.move_left(mut ed)
+            }
+            i += 1u64
+            continue
+        }
+        if b == 27u8 {
+            keys.esc = 1i32
+            i += 1u64
+            continue
+        }
+        if b == 3u8 {
+            keys.cancel = true
+            keys.rest = rest_after(chunk, i + 1u64)
+            break
+        }
+        if b == 4u8 {
+            if app.editor.Editor.text(ed).is_empty() {
+                keys.quit = true
+                keys.rest = rest_after(chunk, i + 1u64)
+                break
+            }
+            let _ = app.editor.Editor.delete_forward(mut ed)
+            keys.changed = true
+            i += 1u64
+            continue
+        }
+        if b == 127u8 || b == 8u8 {
+            let _ = app.editor.Editor.delete_backward(mut ed)
+            keys.changed = true
+            i += 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            match enter_action(app.editor.Editor.text(ed)) {
+                .Empty => {
+                    keys.submit = true
+                    keys.rest = rest_after(chunk, i + 1u64)
+                    break
+                },
+                .Run => {
+                    keys.submit = true
+                    keys.rest = rest_after(chunk, i + 1u64)
+                    break
+                },
+                .Continue => {
+                    app.editor.Editor.insert(mut ed, "\n")
+                    keys.changed = true
+                },
+                .Refuse { message } => {
+                    keys.refused = .Some(message)
+                    keys.rest = rest_after(chunk, i + 1u64)
+                    break
+                },
+            }
+            i += 1u64
+            continue
+        }
+        if b == 9u8 {
+            i += 1u64
+            continue
+        }
+        if b < 32u8 {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        while i < chunk.len() && chunk[i] >= 32u8 && chunk[i] != 127u8 {
+            i += 1u64
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(chunk[start..i])?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        if !text.is_empty() {
+            app.editor.Editor.insert(mut ed, text)
+            keys.changed = true
+        }
+    }
+    keys
+}
+
+priv fn history_up(mut ed: app.editor.Editor, history: Vec<str>, mut hist_pos: u64, mut draft: str) {
+    if history.is_empty() || hist_pos == 0u64 {
+        return
+    }
+    if hist_pos == history.len() {
+        draft = app.editor.Editor.text(ed)
+    }
+    hist_pos -= 1u64
+    let text: str = history[hist_pos].clone()
+    ed = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, text)
+}
+
+priv fn history_down(mut ed: app.editor.Editor, history: Vec<str>, mut hist_pos: u64, mut draft: str) {
+    if hist_pos >= history.len() {
+        return
+    }
+    hist_pos += 1u64
+    let text: str = if hist_pos == history.len() { draft.clone() } else { history[hist_pos].clone() }
+    ed = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, text)
+}
+
+/// The prompt from the current user, host, directory and home.
+priv fn prompt_now() -> str needs { shell.job.JobSys, std.sys.Env } {
+    let user: str = std.sys.Env.var("USER") ?? "user"
+    let full_host: str = try {
+        std.sys.Env.hostname()?
+    } catch {
+        std.sys.IoError { .. } => "localhost",
+    }
+    let host: str = short_host(full_host)
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    app.render.prompt(user, host, shell.job.getcwd(), home)
+}
+
+priv fn short_host(full: str) -> str {
+    let parts: Vec<str> = full.split(".").clone()
+    if parts.is_empty() {
+        return full.clone()
+    }
+    let first: str = parts[0].clone()
+    if first.is_empty() {
+        return full.clone()
+    }
+    first
+}
+
+/// Write synchronised output for the current commandline.
+priv fn repaint(mut painted: Option<app.render.Frame>, ed: app.editor.Editor) needs { shell.job.JobSys, std.sys.Env } {
+    let frame: app.render.Frame = app.render.frame(prompt_now(), app.editor.Editor.text(ed), app.editor.Editor.cursor(ed))
+    show(painted.clone(), frame.clone())
+    painted = .Some(frame)
+}
+
+/// Paint one frame, then position the cursor. The previous frame tells how
+/// far to move up and which stale rows to clear.
+priv fn show(prev: Option<app.render.Frame>, frame: app.render.Frame) needs { shell.job.JobSys } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(app.render.sync_begin())
+    match prev {
+        .Some(p) => {
+            out.push_str("\r")
+            out.push_str(app.render.up(p.cursor_row))
+        },
+        .None => out.push_str("\r"),
+    }
+    let n: u64 = frame.lines.len()
+    for i in 0..n {
+        out.push_str("\x1b[K")
+        out.push_str(frame.lines[i].clone())
+        if i + 1u64 < n {
+            out.push_str("\r\n")
+        }
+    }
+    let prev_rows: u64 = match prev {
+        .Some(p) => p.lines.len(),
+        .None => 0u64,
+    }
+    if prev_rows > n {
+        for _ in n..prev_rows {
+            out.push_str("\r\n")
+            out.push_str("\x1b[K")
+        }
+    }
+    let bottom: u64 = if prev_rows > n { prev_rows - 1u64 } else { n - 1u64 }
+    out.push_str("\r")
+    if bottom > frame.cursor_row {
+        out.push_str(app.render.up(bottom - frame.cursor_row))
+    }
+    if frame.cursor_col > 0u64 {
+        out.push_str(app.render.cuf(frame.cursor_col))
+    }
+    out.push_str(app.render.sync_end())
+    let _ = shell.job.write_fd(1i32, out.view_of())
+}
+
+priv fn write_text(text: str) needs { shell.job.JobSys } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = shell.job.write_fd(1i32, bytes.view_of())
+}

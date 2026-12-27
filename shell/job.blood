@@ -57,6 +57,10 @@ pub extern service JobSys {
     priv fn random_seed(seed: i32) -> i32 = "brash_random_seed"
     priv fn pid() -> i32 = "brash_pid"
     priv fn self_path(@ptr buf: [u8], len: u64) -> i32 = "brash_self_path"
+    priv fn term_raw(fd: i32) -> i32 = "brash_job_term_raw"
+    priv fn term_restore(fd: i32) -> i32 = "brash_job_term_restore"
+    priv fn term_read(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "brash_job_term_read"
+    priv fn resized_flag() -> i32 = "brash_job_resized"
 }
 
 /// Ignore QUIT/TSTP/TTIN/TTOU, remember INT, make this process a group leader,
@@ -68,6 +72,28 @@ pub fn init(tty: i32) -> i32 needs { JobSys } {
 /// Read and clear the Ctrl-C flag.
 pub fn interrupted() -> bool needs { JobSys } {
     JobSys.interrupted() != 0i32
+}
+
+/// Read and clear the resize (SIGWINCH) flag.
+pub fn resized() -> bool needs { JobSys } {
+    JobSys.resized_flag() != 0i32
+}
+
+/// Switch the terminal to the interactive line-editor mode. Returns 0 or
+/// `-errno`; the original settings are saved for `term_restore`.
+pub fn term_raw(fd: i32) -> i32 needs { JobSys } {
+    JobSys.term_raw(fd)
+}
+
+/// Put the saved terminal settings back. Safe to call more than once.
+pub fn term_restore(fd: i32) -> i32 needs { JobSys } {
+    JobSys.term_restore(fd)
+}
+
+/// One blocking read that keeps `-EINTR` visible so a Ctrl-C or resize can be
+/// handled by the caller.
+pub fn term_read(fd: i32, buf: [u8], len: u64) -> i32 needs { JobSys } {
+    JobSys.term_read(fd, buf, len)
 }
 
 priv fn push_nul_list(items: Vec<str>) -> std.bytes.Bytes {

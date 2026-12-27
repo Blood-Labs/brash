@@ -24,16 +24,23 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 extern char **environ;
 
 static volatile sig_atomic_t brash_int_flag = 0;
+static volatile sig_atomic_t brash_winch_flag = 0;
 
 static void brash_int_handler(int sig) {
     (void)sig;
     brash_int_flag = 1;
+}
+
+static void brash_winch_handler(int sig) {
+    (void)sig;
+    brash_winch_flag = 1;
 }
 
 /* Parse a NUL-separated list into a NULL-terminated vector. The buffer must
@@ -83,6 +90,10 @@ int32_t brash_job_init(int32_t tty) {
     sa.sa_handler = brash_int_handler;
     sa.sa_flags = 0;
     if (sigaction(SIGINT, &sa, NULL) != 0) return -errno;
+
+    sa.sa_handler = brash_winch_handler;
+    sa.sa_flags = 0;
+    if (sigaction(SIGWINCH, &sa, NULL) != 0) return -errno;
 
     /* A session leader already owns its group; anything else joins itself. */
     if (getpgrp() != getpid()) {
@@ -419,4 +430,67 @@ int32_t brash_self_path(uint8_t *buf, uint64_t len) {
     if (n < 0) return -errno;
     buf[n] = 0;
     return (int32_t)n;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Interactive terminal state: raw mode while the line editor reads keys,    */
+/* cooked mode around a command, and the original settings on every exit.  */
+
+static struct termios brash_term_original;
+static int32_t brash_term_fd = -1;
+static int brash_term_have = 0;
+static int brash_term_atexit_registered = 0;
+
+/* Last-resort restore for a normal process exit; a structured return already
+ * calls `brash_job_term_restore` first, so this normally finds it done. */
+static void brash_term_atexit_restore(void) {
+    if (brash_term_have) {
+        (void)tcsetattr(brash_term_fd, TCSADRAIN, &brash_term_original);
+    }
+}
+
+/* Canonical/echo off so each key arrives immediately; ISIG stays on so Ctrl-C
+ * interrupts the blocking read, matching fish's cancel path. OPOST stays on so
+ * a written newline still becomes CRLF for the terminal. */
+int32_t brash_job_term_raw(int32_t fd) {
+    if (fd < 0) return -EBADF;
+    if (!isatty(fd)) return -ENOTTY;
+    if (!brash_term_have || brash_term_fd != fd) {
+        if (tcgetattr(fd, &brash_term_original) != 0) return -errno;
+        brash_term_fd = fd;
+        brash_term_have = 1;
+    }
+    if (!brash_term_atexit_registered && atexit(brash_term_atexit_restore) == 0) {
+        brash_term_atexit_registered = 1;
+    }
+    struct termios raw = brash_term_original;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+    raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL | INLCR);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSADRAIN, &raw) != 0) return -errno;
+    return 0;
+}
+
+/* Put the saved settings back; safe to call more than once. */
+int32_t brash_job_term_restore(int32_t fd) {
+    if (!brash_term_have || brash_term_fd != fd) return 0;
+    if (tcsetattr(fd, TCSADRAIN, &brash_term_original) != 0) return -errno;
+    return 0;
+}
+
+/* One blocking read that keeps EINTR visible: a Ctrl-C or resize returns
+ * -EINTR so the caller can clear the line or repaint. */
+int32_t brash_job_term_read(int32_t fd, uint8_t *buf, uint64_t len) {
+    if (fd < 0 || buf == NULL || len == 0) return -EINVAL;
+    ssize_t n = read(fd, buf, (size_t)len);
+    if (n < 0) return -errno;
+    return (int32_t)n;
+}
+
+/* Read and clear the SIGWINCH flag. */
+int32_t brash_job_resized(void) {
+    int32_t was = brash_winch_flag ? 1 : 0;
+    brash_winch_flag = 0;
+    return was;
 }

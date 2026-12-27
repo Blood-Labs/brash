@@ -1,0 +1,95 @@
+/// Behavior tests for `app.render`. Every expectation was checked against fish
+/// 3.7 at 80x24 with an empty HOME; these functions are pure.
+namespace app.render_tests
+
+test "root keeps a single slash" {
+    assert app.render.short_path("/", "/home/kevin") == "/"
+}
+
+test "the home directory becomes a tilde" {
+    assert app.render.short_path("/home/kevin", "/home/kevin") == "~"
+}
+
+test "below home keeps the tilde prefix" {
+    assert app.render.short_path("/home/kevin/work", "/home/kevin") == "~/work"
+    assert app.render.short_path("/home/kevin/some/deep/directory", "/home/kevin") == "~/s/d/directory"
+}
+
+test "every component before the last is one grapheme" {
+    assert app.render.short_path("/tmp/opencode/fishpty-basic-abc/work", "/tmp/opencode/fishpty-basic-abc/home") == "/t/o/f/work"
+    assert app.render.short_path("/usr/share/fish", "/home/kevin") == "/u/s/fish"
+}
+
+test "hidden components keep their dot and first letter" {
+    assert app.render.short_path("/tmp/opencode/x/.hidden/.config/deep", "") == "/t/o/x/.h/.c/deep"
+}
+
+test "a leading dot keeps two graphemes, a later dot keeps one" {
+    assert app.render.short_path("/tmp/x/..abc/b/c", "") == "/t/x/../b/c"
+    assert app.render.short_path("/tmp/x/-.x/b/c", "") == "/t/x/-/b/c"
+    assert app.render.short_path("/tmp/x/a.b.c/b/c", "") == "/t/x/a/b/c"
+}
+test "a non-matching home leaves the path absolute" {
+    assert app.render.short_path("/tmp/work", "/home/kevin") == "/t/work"
+    assert app.render.short_path("/home/kevinx/work", "/home/kevin") == "/h/k/work"
+}
+
+test "the prompt matches fish's user@host short-path form" {
+    assert app.render.prompt("kevin", "ubuntu-h7", "/tmp/opencode/fishpty-basic-abc/work", "/tmp/opencode/fishpty-basic-abc/home") == "kevin@ubuntu-h7 /t/o/f/work> "
+}
+
+test "an empty buffer is one row with the prompt" {
+    let f: app.render.Frame = app.render.frame("p> ", "", 0u64)
+    assert f.lines.len() == 1u64
+    assert f.lines[0] == "p> "
+    assert f.cursor_row == 0u64
+    assert f.cursor_col == 3u64
+}
+
+test "the cursor moves with the typed text" {
+    let f: app.render.Frame = app.render.frame("p> ", "abc", 3u64)
+    assert f.lines[0] == "p> abc"
+    assert f.cursor_row == 0u64
+    assert f.cursor_col == 6u64
+}
+
+test "a continuation row is indented by the prompt width" {
+    let f: app.render.Frame = app.render.frame("p> ", "ab\ncd", 5u64)
+    assert f.lines.len() == 2u64
+    assert f.lines[0] == "p> ab"
+    assert f.lines[1] == "   cd"
+    assert f.cursor_row == 1u64
+    assert f.cursor_col == 5u64
+}
+
+test "a cursor in the first row stays there" {
+    let f: app.render.Frame = app.render.frame("p> ", "ab\ncd", 1u64)
+    assert f.cursor_row == 0u64
+    assert f.cursor_col == 4u64
+}
+
+test "a trailing newline opens a blank continuation row" {
+    let f: app.render.Frame = app.render.frame("p> ", "ab\n", 3u64)
+    assert f.lines.len() == 2u64
+    assert f.lines[0] == "p> ab"
+    assert f.lines[1] == "   "
+    assert f.cursor_row == 1u64
+    assert f.cursor_col == 3u64
+}
+
+test "multi-byte graphemes count once" {
+    let f: app.render.Frame = app.render.frame("p> ", "é", 2u64)
+    assert f.cursor_col == 4u64
+}
+
+test "escape helpers emit only when needed" {
+    assert app.render.up(0u64) == ""
+    assert app.render.up(2u64) == "\x1b[2A"
+    assert app.render.cuf(0u64) == ""
+    assert app.render.cuf(29u64) == "\x1b[29C"
+}
+
+test "synchronised output markers bracket a repaint" {
+    assert app.render.sync_begin() == "\x1b[?2026h"
+    assert app.render.sync_end() == "\x1b[?2026l"
+}

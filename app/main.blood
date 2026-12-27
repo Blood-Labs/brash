@@ -1,5 +1,5 @@
-/// `brash` entry: `--version`, `-c <script>` and script files. Other M0
-/// argument shapes are still rejected without running anything.
+/// `brash` entry: `--version`, `-c <script>`, script files, and the
+/// interactive loop when there are no arguments.
 namespace app
 
 /// The single source of truth for `--version`. Keep fish's
@@ -10,15 +10,20 @@ priv enum Mode {
     SilentExit,
     Version,
     Reject,
+    Interactive,
     Command { script: str, load: bool },
     File { path: str, argv: Vec<str> },
 }
 
 /// Pure argument dispatch. `-c` takes exactly one script; a bare path is a
-/// script file with its remaining words as `$argv`. `--load-config -c`
-/// explicitly asks for the user's startup files; plain `-c` stays side-effect
-/// free so tests and conformance runs never touch the live configuration.
+/// script file with its remaining words as `$argv`; no arguments is the
+/// interactive loop. `--load-config -c` explicitly asks for the user's startup
+/// files; plain `-c` stays side-effect free so tests and conformance runs never
+/// touch the live configuration.
 priv fn dispatch(args: Vec<str>) -> Mode {
+    if args.is_empty() {
+        return .Interactive
+    }
     if args.len() == 3u64 && args[0] == "--load-config" && args[1] == "-c" {
         return .Command { script: args[2].clone(), load: true }
     }
@@ -85,6 +90,10 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             if ok { 0u8 } else { 1u8 }
         },
         .Command { script, load } => run_source(script, [], load),
+        .Interactive => {
+            let sh: shell.Shell = shell.Shell.new()
+            app.repl.run(mut sh)
+        },
         .File { path, argv } => match read_file(path) {
             .Some(source) => run_source(source, argv, false),
             .None => {

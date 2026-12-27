@@ -1,0 +1,184 @@
+/// `app.render`: the pure screen model behind the interactive prompt.
+///
+/// The REPL asks this module for the prompt text and for a `Frame` describing
+/// every screen row the commandline occupies. Escape sequences are built here
+/// too, but nothing is written: `app.repl` owns the terminal.
+///
+/// Fish 3.7 is the black-box specification. At 80x24 with an empty HOME its
+/// prompt is `user@host short-path> `, and `prompt_pwd` shortens every
+/// component except the last to its first character (`/tmp/opencode/x/work`
+/// becomes `/t/o/x/work`, `$HOME` becomes `~`, root stays `/`). A continuation
+/// line is indented by exactly the prompt's width.
+namespace app.render
+
+/// One painted commandline: the rows to write and where the cursor ends.
+pub struct Frame {
+    pub lines: Vec<str>,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+}
+
+/// `user@host pwd> ` with fish's short path.
+pub fn prompt(user: str, host: str, cwd: str, home: str) -> str {
+    "${user}@${host} ${short_path(cwd, home)}> "
+}
+
+/// Fish's `prompt_pwd`: `~` for the home directory, `~/rest` below it, and
+/// every component before the last collapsed to its first grapheme.
+pub fn short_path(cwd: str, home: str) -> str {
+    if cwd.is_empty() {
+        return "~"
+    }
+    if !home.is_empty() {
+        if cwd == home {
+            return "~"
+        }
+        let prefix: str = "${home}/"
+        if cwd.starts_with(prefix) {
+            let rest: str = cwd[prefix.len()..cwd.len()].clone()
+            if rest.is_empty() {
+                return "~"
+            }
+            return "~/${abbreviate(rest)}"
+        }
+    }
+    abbreviate(cwd)
+}
+
+/// Build the rows for `text` at `cursor`. The first row carries the prompt;
+/// each later row is indented by the prompt's width, as fish does.
+pub fn frame(prompt: str, text: str, cursor: u64) -> Frame {
+    let width: u64 = grapheme_count(prompt.clone())
+    let parts: Vec<str> = split_lines(text.clone())
+    let row: u64 = row_at(text.clone(), cursor)
+    let column: u64 = column_at(text.clone(), cursor)
+    let pad: str = std.text.repeat(" ".clone(), width)
+    let lines: Vec<str> = []
+    for i in 0..parts.len() {
+        if i == 0u64 {
+            lines.push("${prompt}${parts[i]}")
+        } else {
+            lines.push("${pad}${parts[i]}")
+        }
+    }
+    Frame { lines, cursor_row: row, cursor_col: width + column }
+}
+
+/// `\e[<n>A`, or empty when there is nothing to move.
+pub fn up(rows: u64) -> str {
+    if rows == 0u64 {
+        return ""
+    }
+    "\x1b[${rows}A"
+}
+
+/// `\e[<n>C`, or empty when the column is zero.
+pub fn cuf(columns: u64) -> str {
+    if columns == 0u64 {
+        return ""
+    }
+    "\x1b[${columns}C"
+}
+
+/// Synchronized-output begin (DECSET 2026).
+pub fn sync_begin() -> str {
+    "\x1b[?2026h"
+}
+
+/// Synchronized-output end (DECRST 2026).
+pub fn sync_end() -> str {
+    "\x1b[?2026l"
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let parts: Vec<str> = text.split("\n").clone()
+    if parts.is_empty() {
+        let empty: Vec<str> = []
+        empty.push("")
+        return empty
+    }
+    parts
+}
+
+priv fn row_at(text: str, cursor: u64) -> u64 {
+    let row: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = if cursor < text.len() { cursor } else { text.len() }
+    while i < limit {
+        if text.byte(i) == 10u8 {
+            row += 1u64
+        }
+        i += 1u64
+    }
+    row
+}
+
+priv fn column_at(text: str, cursor: u64) -> u64 {
+    let start: u64 = line_start(text, cursor)
+    let limit: u64 = if cursor < text.len() { cursor } else { text.len() }
+    let i: u64 = start
+    let count: u64 = 0u64
+    while i < limit {
+        i = std.text.next_grapheme(text, i)
+        count += 1u64
+    }
+    count
+}
+
+priv fn line_start(text: str, cursor: u64) -> u64 {
+    let i: u64 = if cursor < text.len() { cursor } else { text.len() }
+    while i > 0u64 {
+        if text.byte(i - 1u64) == 10u8 {
+            return i
+        }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn grapheme_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        i = std.text.next_grapheme(text, i)
+        count += 1u64
+    }
+    count
+}
+
+priv fn abbreviate(path: str) -> str {
+    if path == "/" {
+        return "/"
+    }
+    let parts: Vec<str> = path.split("/").clone()
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.is_empty() {
+            if i == 0u64 && path.starts_with("/") {
+                out.push("")
+            }
+            continue
+        }
+        if i + 1u64 == parts.len() {
+            out.push(part)
+        } else {
+            out.push(short_component(part))
+        }
+    }
+    std.text.join(out, "/")
+}
+
+/// Fish keeps one grapheme, but a component that starts with a dot keeps two:
+/// `.hidden` becomes `.h`, `..abc` becomes `..`, `-.x` becomes `-`.
+priv fn short_component(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let end: u64 = std.text.next_grapheme(text, 0u64)
+    if text.byte(0u64) == 46u8 && end < text.len() {
+        let second: u64 = std.text.next_grapheme(text, end)
+        return text[0u64..second].clone()
+    }
+    text[0u64..end].clone()
+}
