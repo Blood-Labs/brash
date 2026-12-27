@@ -1,0 +1,6 @@
+{
+  "name": "jobs",
+  "setup": "",
+  "keys": "sleep 1 &; jobs\r",
+  "mask": ["\\b\\d{5,}\\b"]
+}
