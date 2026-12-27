@@ -252,8 +252,10 @@ Aliases: `python` uses `python3`, `apt-get` uses `apt`, `pip3` uses `pip`. For `
 
 1. **Foundation:** contracts, oracle, regex-vendor
 2. **Language:** lexer, job-shim, parser, expand, eval
-3. **Builtins:** builtins-core, builtins-text, helpers, jobs, abbr, history, config-load
-4. **Interactive:** editor, repl, vi-keys, suggest, highlight, prompt, paste, pager, listing
+3. **Builtins:** builtins-core, builtins-text, helpers, config-load
+4. **Interactive:** editor, repl, jobs, vi-keys, suggest, highlight, prompt, paste, pager, listing
+
+`jobs` waits for `repl`: its check is a PTY case typed into an interactive shell, which does not exist before Phase 2. `abbr` and `history` also need the editor, so they run after `repl` in the interactive group.
 5. **Completions:** comp-repo, comp-engine, comp-gen, comp-live, comp-specs-1, comp-specs-2, comp-specs-3, comp-specs-4, comp-vendor
 6. **Proof:** usage-scan, gates, docs, then Kevin's soak
 
