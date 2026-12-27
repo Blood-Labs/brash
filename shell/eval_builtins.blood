@@ -1,104 +1,10 @@
-/// Builtin command implementations for `shell.eval`: the flow/pipe subset of
-/// `set`, `math`, `count`, `string`, `break`, `continue`, `return` and `exit`.
+/// Text builtin implementations for `shell.eval`: `math` and `string`. The
+/// core builtins and their table live in `shell.builtins_core`; the
+/// `builtins-text` card later takes these two over.
 namespace shell.eval
 
 // ---------------------------------------------------------------------------
 // Builtins
-
-priv fn builtin_set(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
-    let _ = io
-    let scope: Option<shell.Scope> = .None
-    let export: Option<bool> = .None
-    let erase: bool = false
-    let query: bool = false
-    let append: bool = false
-    let name: str = ""
-    let values: Vec<str> = []
-    let seen_name: bool = false
-    for i in 1..argv.len() {
-        let arg: str = argv[i].clone()
-        if !seen_name && arg.starts_with("-") && arg.len() > 1u64 {
-            match arg {
-                "-l" => scope = .Some(.Local),
-                "-f" => scope = .Some(.Function),
-                "-g" => scope = .Some(.Global),
-                "-U" => scope = .Some(.Universal),
-                "-x" => export = .Some(true),
-                "-u" => export = .Some(false),
-                "-e" => erase = true,
-                "-q" => query = true,
-                "-a" => append = true,
-                _ => (),
-            }
-        } else if !seen_name {
-            name = arg
-            seen_name = true
-        } else {
-            values.push(arg)
-        }
-    }
-    if !seen_name {
-        return 1i32
-    }
-    if erase {
-        let existed: bool = shell.Shell.get(sh, name).len() > 0u64 || exists(sh, name)
-        remove_var(mut sh, name)
-        return if existed { 0i32 } else { 1i32 }
-    }
-    if query {
-        return if exists(sh, name) { 0i32 } else { 1i32 }
-    }
-    if append {
-        let merged: Vec<str> = shell.Shell.get(sh, name)
-        for value in values {
-            merged.push(value.clone())
-        }
-        shell.Shell.set(mut sh, name, merged, scope, export)
-        return 0i32
-    }
-    let final_values: Vec<str> = values.clone()
-    if values.is_empty() {
-        final_values = []
-    }
-    shell.Shell.set(mut sh, name, final_values, scope, export)
-    0i32
-}
-
-priv fn exists(sh: shell.Shell, name: str) -> bool {
-    if name == "status" || name == "pipestatus" || name == "argv" {
-        return true
-    }
-    if !shell.Shell.get(sh, name).is_empty() {
-        return true
-    }
-    let i: u64 = sh.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        if sh.scopes[i].contains(name) {
-            return true
-        }
-    }
-    sh.vars.contains(name)
-}
-
-priv fn remove_var(mut sh: shell.Shell, name: str) {
-    let _ = sh.vars.remove(name)
-    let i: u64 = sh.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let _ = sh.scopes[i].remove(name)
-    }
-}
-
-priv fn builtin_count(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
-    if argv.len() > 1u64 {
-        write_stream(io.stdout, "${argv.len() - 1u64}\n")
-        return 0i32
-    }
-    let lines: Vec<str> = input_lines(io)
-    write_stream(io.stdout, "${lines.len()}\n")
-    0i32
-}
 
 priv fn builtin_math(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
     if argv.len() < 2u64 {

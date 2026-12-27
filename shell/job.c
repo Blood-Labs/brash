@@ -20,8 +20,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -298,4 +301,122 @@ int32_t brash_fd_close(int32_t fd) {
     if (fd < 0) return -EINVAL;
     if (close(fd) != 0) return -errno;
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Builtin support: umask, resource limits, access checks, cwd, random.      */
+
+/* Query the umask with `mask < 0`, or set it and return the previous mask. */
+int32_t brash_umask(int32_t mask) {
+    if (mask < 0) {
+        mode_t old = umask(0);
+        umask(old);
+        return (int32_t)old;
+    }
+    return (int32_t)umask((mode_t)mask);
+}
+
+/* Resource ids follow fish's ulimit letters: 0 -c, 1 -d, 2 -e, 3 -f, 4 -i,
+ * 5 -l, 6 -m, 7 -n, 8 -q, 9 -r, 10 -s, 11 -t, 12 -u, 13 -v, 14 -y. */
+static int brash_rlim_resource(int32_t which, int *resource) {
+    switch (which) {
+        case 0: *resource = RLIMIT_CORE; return 0;
+        case 1: *resource = RLIMIT_DATA; return 0;
+        case 2: *resource = RLIMIT_NICE; return 0;
+        case 3: *resource = RLIMIT_FSIZE; return 0;
+        case 4: *resource = RLIMIT_SIGPENDING; return 0;
+        case 5: *resource = RLIMIT_MEMLOCK; return 0;
+        case 6: *resource = RLIMIT_RSS; return 0;
+        case 7: *resource = RLIMIT_NOFILE; return 0;
+        case 8: *resource = RLIMIT_MSGQUEUE; return 0;
+        case 9: *resource = RLIMIT_RTPRIO; return 0;
+        case 10: *resource = RLIMIT_STACK; return 0;
+        case 11: *resource = RLIMIT_CPU; return 0;
+        case 12: *resource = RLIMIT_NPROC; return 0;
+        case 13: *resource = RLIMIT_AS; return 0;
+        case 14: *resource = RLIMIT_RTTIME; return 0;
+        default: return -EINVAL;
+    }
+}
+
+/* Returns the raw limit, -1 for unlimited, or -2 on error. */
+int64_t brash_rlimit_get(int32_t which, int32_t hard) {
+    int resource = 0;
+    if (brash_rlim_resource(which, &resource) != 0) return -2;
+    struct rlimit rl;
+    if (getrlimit((__rlimit_resource_t)resource, &rl) != 0) return -2;
+    uint64_t value = hard ? rl.rlim_max : rl.rlim_cur;
+    if (value == RLIM_INFINITY) return -1;
+    return (int64_t)value;
+}
+
+/* A negative `value` means unlimited. Returns 0 or -errno. */
+int32_t brash_rlimit_set(int32_t which, int32_t hard, int64_t value) {
+    int resource = 0;
+    if (brash_rlim_resource(which, &resource) != 0) return -EINVAL;
+    struct rlimit rl;
+    if (getrlimit((__rlimit_resource_t)resource, &rl) != 0) return -errno;
+    rlim_t limit = value < 0 ? RLIM_INFINITY : (rlim_t)value;
+    if (hard) {
+        rl.rlim_max = limit;
+    } else {
+        rl.rlim_cur = limit;
+    }
+    if (setrlimit((__rlimit_resource_t)resource, &rl) != 0) return -errno;
+    return 0;
+}
+
+/* `mode` uses the POSIX R_OK/W_OK/X_OK values. Returns 0 or -errno. */
+int32_t brash_access(const uint8_t *path, int32_t mode) {
+    if (path == NULL) return -EINVAL;
+    if (access((const char *)path, mode) != 0) return -errno;
+    return 0;
+}
+
+/* Write the working directory into `buf`; returns its length or -errno. */
+int32_t brash_getcwd(uint8_t *buf, uint64_t len) {
+    if (buf == NULL || len == 0) return -EINVAL;
+    if (getcwd((char *)buf, (size_t)len) == NULL) return -errno;
+    return (int32_t)strlen((const char *)buf);
+}
+
+int32_t brash_isatty(int32_t fd) {
+    return isatty(fd) ? 1 : 0;
+}
+
+static uint64_t brash_random_state = 0;
+
+static void brash_random_seed_now(void) {
+    uint64_t seed = (uint64_t)getpid();
+    seed ^= (uint64_t)time(NULL) << 16;
+    seed ^= (uint64_t)(uintptr_t)&brash_random_state;
+    brash_random_state = seed == 0 ? 1 : seed;
+}
+
+/* An integer in [0, max). A non-positive max returns 0. */
+int32_t brash_random(int32_t max) {
+    if (brash_random_state == 0) brash_random_seed_now();
+    brash_random_state ^= brash_random_state << 13;
+    brash_random_state ^= brash_random_state >> 7;
+    brash_random_state ^= brash_random_state << 17;
+    if (max <= 0) return 0;
+    return (int32_t)(brash_random_state % (uint64_t)max);
+}
+
+int32_t brash_random_seed(int32_t seed) {
+    brash_random_state = seed == 0 ? 1 : (uint64_t)seed;
+    return 0;
+}
+
+int32_t brash_pid(void) {
+    return (int32_t)getpid();
+}
+
+/* The executable path from /proc/self/exe; returns its length or -errno. */
+int32_t brash_self_path(uint8_t *buf, uint64_t len) {
+    if (buf == NULL || len < 2) return -EINVAL;
+    ssize_t n = readlink("/proc/self/exe", (char *)buf, (size_t)(len - 1));
+    if (n < 0) return -errno;
+    buf[n] = 0;
+    return (int32_t)n;
 }

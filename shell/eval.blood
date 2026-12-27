@@ -11,49 +11,52 @@ namespace shell.eval
 // ---------------------------------------------------------------------------
 // Entry points
 
-/// Run a parsed block and return its final status.
+/// Run a parsed block and return its final status. Environment variables
+/// become exported globals on the first call, the way fish imports them.
 pub fn eval(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    import_env(mut sh)
     run_block(mut sh, block, io)
 }
 
-/// Run a builtin by name, or `.None` when the name is not one this module knows.
+/// Run a builtin by name, or `.None` when the name is not a builtin. The core
+/// table is `shell.builtins_core.run`; `math` and `string` stay here until the
+/// `builtins-text` card owns them.
 pub fn run_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
     if argv.is_empty() {
         return .None
     }
+    if shell.builtins_core.run(mut sh, argv.clone(), io) is .Some(code) {
+        return .Some(code)
+    }
+    text_builtin(argv, io)
+}
+
+/// The text builtins (`math`, `string`), or `.None`.
+pub fn text_builtin(argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys } {
+    if argv.is_empty() {
+        return .None
+    }
     match argv[0].clone() {
-        "set" => .Some(builtin_set(mut sh, argv, io)),
         "math" => .Some(builtin_math(argv, io)),
-        "count" => .Some(builtin_count(argv, io)),
         "string" => .Some(builtin_string(argv, io)),
-        "break" => {
-            sh.flow = .Break
-            .Some(0i32)
-        }
-        "continue" => {
-            sh.flow = .Continue
-            .Some(0i32)
-        }
-        "return" => {
-            sh.flow = .Return
-            sh.flow_status = status_arg(argv)
-            .Some(sh.flow_status)
-        }
-        "exit" => {
-            sh.flow = .Exit
-            sh.flow_status = status_arg(argv)
-            .Some(sh.flow_status)
-        }
         _ => .None,
     }
 }
 
-priv fn status_arg(argv: Vec<str>) -> i32 {
-    if argv.len() < 2u64 {
-        return 0i32
+/// Import the process environment into the shell's variables.
+priv fn import_env(mut sh: shell.Shell) needs { shell.job.JobSys, std.sys.Env } {
+    for pair in std.sys.Env.vars() {
+        let name: str = pair.0.clone()
+        if !sh.vars.contains(name.clone()) {
+            sh.vars.insert(name.clone(), [pair.1.clone()])
+            let _ = sh.exported.insert(name)
+        }
     }
-    let v: i64 = int_or(argv[1].clone(), 0i64)
-    if v < 0i64 { 0i32 } else { v.to_i32() }
+    let cwd: str = shell.job.getcwd()
+    if !cwd.is_empty() {
+        sh.vars.insert("PWD", [cwd.clone()])
+        let _ = sh.exported.insert("PWD".clone())
+    }
 }
 
 pub fn int_or(text: str, fallback: i64) -> i64 {
@@ -68,7 +71,7 @@ pub fn int_or(text: str, fallback: i64) -> i64 {
 // ---------------------------------------------------------------------------
 // Blocks and jobs
 
-priv fn run_block(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+pub fn run_block(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
     let prev_link: Option<lang.Link> = .None
     for i in 0..block.jobs.len() {
         if sh.flow != .Normal {
@@ -480,6 +483,11 @@ priv fn autoload(mut sh: shell.Shell, name: str, io: shell.Io) -> bool needs { s
     sh.functions.contains(name)
 }
 
+/// Spawn an external command with the shell's exported environment.
+pub fn run_external(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    spawn_external(mut sh, argv, [], io)
+}
+
 priv fn spawn_external(mut sh: shell.Shell, argv: Vec<str>, assigns: Vec<(str, str)>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
     let env: Vec<str> = build_env(sh, assigns)
     let pairs: Vec<(i32, i32)> = [(0i32, io.stdin), (1i32, io.stdout), (2i32, io.stderr)]
@@ -520,9 +528,9 @@ priv fn build_env(sh: shell.Shell, assigns: Vec<(str, str)>) -> Vec<str> needs {
         map.insert(pair.0.clone(), pair.1.clone())
     }
     for name in sh.exported.items_view() {
-        match sh.vars.get_cloned(name) {
-            .Some(values) => map.insert(name.clone(), std.text.join(values.clone(), " ")),
-            .None => (),
+        let values: Vec<str> = shell.Shell.get(sh, name.clone())
+        if !values.is_empty() {
+            map.insert(name.clone(), std.text.join(values.clone(), " "))
         }
     }
     for pair in assigns {

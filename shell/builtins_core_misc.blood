@@ -1,0 +1,939 @@
+/// The execution half of `shell.builtins_core`: `count`, `test`/`[`,
+/// `contains`, `cd`, `pwd`, `source`, `eval`, `exec`, `command`, `builtin`,
+/// `type`, `functions`, `status`, `read`, `random`, `time`, `ulimit` and
+/// `umask`. The table, `set`, `echo` and `printf` stay in
+/// `shell/builtins_core.blood`; this file exists only to keep both under
+/// 1,000 lines, the same split `shell.eval` uses.
+namespace shell.builtins_core
+
+priv fn builtin_count(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() > 1u64 {
+        shell.eval.write_stream(io.stdout, "${argv.len() - 1u64}\n")
+        return 0i32
+    }
+    let lines: Vec<str> = stdin_lines(io)
+    shell.eval.write_stream(io.stdout, "${lines.len()}\n")
+    if lines.is_empty() { 1i32 } else { 0i32 }
+}
+
+priv fn stdin_lines(io: shell.Io) -> Vec<str> needs { shell.job.JobSys } {
+    let bytes: Vec<u8> = shell.job.read_fd(io.stdin)
+    if bytes.is_empty() {
+        return []
+    }
+    let raw: str = std.text.from_utf8_lossy(bytes.view_of())
+    let lines: Vec<str> = raw.split("\n")
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].is_empty() {
+        return lines.slice(0u64, lines.len() - 1u64)
+    }
+    lines
+}
+
+priv fn builtin_contains(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let index: bool = false
+    let silent: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'i' => index = true,
+                'h' => silent = true,
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    if at >= argv.len() {
+        shell.eval.write_stream(io.stderr, "contains: Key not specified\n")
+        return 1i32
+    }
+    let key: str = argv[at].clone()
+    let values: Vec<str> = if at + 1u64 < argv.len() { argv.slice(at + 1u64, argv.len()) } else { [] }
+    if silent {
+        return 0i32
+    }
+    for i in 0..values.len() {
+        if values[i] == key {
+            if index {
+                shell.eval.write_stream(io.stdout, "${i + 1u64}\n")
+            }
+            return 0i32
+        }
+    }
+    1i32
+}
+
+priv fn run_test(argv: Vec<str>, io: shell.Io, bracket: bool) -> i32 needs { shell.job.JobSys, std.sys.Fs } {
+    let args: Vec<str> = []
+    if bracket {
+        if argv.len() < 2u64 || argv[argv.len() - 1u64] != "]" {
+            shell.eval.write_stream(io.stderr, "[: missing ']'\n")
+            return 2i32
+        }
+        if argv.len() > 2u64 {
+            args = argv.slice(1u64, argv.len() - 1u64)
+        }
+    } else if argv.len() > 1u64 {
+        args = argv.slice(1u64, argv.len())
+    }
+    test_args(args, io)
+}
+
+priv fn test_args(args: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs } {
+    let n: u64 = args.len()
+    if n == 0u64 {
+        return 2i32
+    }
+    if n == 1u64 {
+        return bool_code(!args[0].is_empty())
+    }
+    if args[0] == "!" {
+        if n == 2u64 {
+            return invert(test_args([args[1].clone()], io))
+        }
+        if n == 3u64 && unary_op(args[1].clone()) {
+            return invert(unary_test(args[1].clone(), args[2].clone(), io))
+        }
+        if n == 4u64 {
+            return invert(test_args([args[1].clone(), args[2].clone(), args[3].clone()], io))
+        }
+    }
+    if n == 2u64 {
+        if unary_op(args[0].clone()) {
+            return unary_test(args[0].clone(), args[1].clone(), io)
+        }
+        shell.eval.write_stream(io.stderr, "test: Missing argument at index 3\n")
+        return 1i32
+    }
+    if n == 3u64 {
+        return binary_test(args[0].clone(), args[1].clone(), args[2].clone(), io)
+    }
+    shell.eval.write_stream(io.stderr, "test: unexpected argument at index 3\n")
+    1i32
+}
+
+priv fn bool_code(yes: bool) -> i32 {
+    if yes { 0i32 } else { 1i32 }
+}
+
+priv fn invert(code: i32) -> i32 {
+    if code == 0i32 { 1i32 } else if code == 1i32 { 0i32 } else { code }
+}
+
+priv fn unary_op(op: str) -> bool {
+    if op == "-n" || op == "-z" || op == "-e" || op == "-f" || op == "-d" {
+        return true
+    }
+    if op == "-r" || op == "-w" || op == "-x" || op == "-s" || op == "-L" {
+        return true
+    }
+    if op == "-t" {
+        return true
+    }
+    false
+}
+
+priv fn unary_test(op: str, operand: str, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs } {
+    if op == "-n" {
+        return bool_code(!operand.is_empty())
+    }
+    if op == "-z" {
+        return bool_code(operand.is_empty())
+    }
+    if op == "-t" {
+        let fd: i64 = shell.eval.int_or(operand.clone(), -1i64)
+        if fd < 0i64 {
+            return 1i32
+        }
+        return bool_code(shell.job.isatty(fd.to_i32()))
+    }
+    if op == "-r" {
+        return bool_code(shell.job.can_access(operand.clone(), 4i32))
+    }
+    if op == "-w" {
+        return bool_code(shell.job.can_access(operand.clone(), 2i32))
+    }
+    if op == "-x" {
+        return bool_code(shell.job.can_access(operand.clone(), 1i32))
+    }
+    let stat: Option<std.sys.Stat> = file_stat(operand.clone())
+    let .Some(info) = stat else {
+        let _ = io
+        return 1i32
+    }
+    if op == "-e" {
+        return 0i32
+    }
+    if op == "-d" {
+        return bool_code(info.kind is .Dir)
+    }
+    if op == "-f" {
+        return bool_code(info.kind is .File)
+    }
+    if op == "-s" {
+        return bool_code(info.len > 0u64)
+    }
+    if op == "-L" {
+        let link: std.Result<str, std.sys.IoError> = try std.sys.Fs.read_link(operand.clone())
+        return bool_code(link.is_ok())
+    }
+    1i32
+}
+
+priv fn file_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(stat)
+}
+
+priv fn binary_test(left: str, op: str, right: str, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs } {
+    if op == "=" || op == "==" {
+        return bool_code(left == right)
+    }
+    if op == "!=" {
+        return bool_code(left != right)
+    }
+    if op == "-a" {
+        return bool_code(!left.is_empty() && !right.is_empty())
+    }
+    if op == "-o" {
+        return bool_code(!left.is_empty() || !right.is_empty())
+    }
+    if numeric_op(op.clone()) {
+        let a: Option<f64> = parse_number(left.clone())
+        let b: Option<f64> = parse_number(right.clone())
+        if a is .None || b is .None {
+            shell.eval.write_stream(io.stderr, "test: Argument is not a number\n")
+            return 2i32
+        }
+        let x: f64 = a ?? 0.0
+        let y: f64 = b ?? 0.0
+        if op == "-eq" {
+            return bool_code(x == y)
+        }
+        if op == "-ne" {
+            return bool_code(x != y)
+        }
+        if op == "-gt" {
+            return bool_code(x > y)
+        }
+        if op == "-lt" {
+            return bool_code(x < y)
+        }
+        if op == "-ge" {
+            return bool_code(x >= y)
+        }
+        return bool_code(x <= y)
+    }
+    shell.eval.write_stream(io.stderr, "test: unexpected argument at index 2\n")
+    1i32
+}
+
+priv fn numeric_op(op: str) -> bool {
+    if op == "-eq" || op == "-ne" || op == "-gt" {
+        return true
+    }
+    if op == "-lt" || op == "-ge" || op == "-le" {
+        return true
+    }
+    false
+}
+
+priv fn parse_number(text: str) -> Option<f64> {
+    let whole: Result<f64, std.Malformed> = try std.num.parse_f64(text.clone())
+    match whole {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cd and pwd
+
+priv fn builtin_cd(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let target: str = ""
+    if argv.len() < 2u64 {
+        target = first_value(sh, "HOME")
+    } else {
+        target = argv[1].clone()
+    }
+    if target == "-" {
+        target = first_value(sh, "OLDPWD")
+    }
+    if target.is_empty() {
+        shell.eval.write_stream(io.stderr, "cd: no home directory\n")
+        return 1i32
+    }
+    let previous: str = shell.job.getcwd()
+    let err: i32 = shell.job.chdir(target.clone())
+    if err != 0i32 {
+        shell.eval.write_stream(io.stderr, "cd: The directory '${target}' does not exist\n")
+        return 1i32
+    }
+    let now: str = shell.job.getcwd()
+    shell.Shell.set(mut sh, "OLDPWD", [previous], .Some(.Global), .Some(true))
+    shell.Shell.set(mut sh, "PWD", [now], .Some(.Global), .Some(true))
+    0i32
+}
+
+priv fn first_value(sh: shell.Shell, name: str) -> str {
+    let values: Vec<str> = shell.Shell.get(sh, name)
+    if values.is_empty() {
+        return ""
+    }
+    values[0].clone()
+}
+
+priv fn builtin_pwd(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let _ = argv
+    let cwd: str = shell.job.getcwd()
+    if cwd.is_empty() {
+        shell.eval.write_stream(io.stderr, "pwd: cannot read the working directory\n")
+        return 1i32
+    }
+    shell.eval.write_stream(io.stdout, "${cwd}\n")
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// source, eval, exec, command and builtin
+
+priv fn builtin_source(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let path: str = argv[1].clone()
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            shell.eval.write_stream(io.stderr, "source: Error encountered while sourcing file '${path}'\n")
+            return 1i32
+        }
+        std.Malformed { .. } => {
+            shell.eval.write_stream(io.stderr, "source: Error encountered while sourcing file '${path}'\n")
+            return 1i32
+        }
+    }
+    let parsed: lang.Parsed = lang.parse(text)
+    if !parsed.errors.is_empty() {
+        shell.eval.write_stream(io.stderr, "${parsed.errors[0].message}\n")
+        return 1i32
+    }
+    shell.eval.run_block(mut sh, parsed.block, io)
+}
+
+priv fn builtin_eval(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let script: str = std.text.join(argv.slice(1u64, argv.len()), " ")
+    let parsed: lang.Parsed = lang.parse(script)
+    if !parsed.errors.is_empty() {
+        shell.eval.write_stream(io.stderr, "${parsed.errors[0].message}\n")
+        return 1i32
+    }
+    shell.eval.run_block(mut sh, parsed.block, io)
+}
+
+priv fn builtin_exec(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let code: i32 = shell.eval.run_external(mut sh, argv.slice(1u64, argv.len()), io)
+    sh.flow = .Exit
+    sh.flow_status = code
+    code
+}
+
+priv fn builtin_command(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let silent: bool = false
+    let print_path: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                's' => silent = true,
+                'q' => silent = true,
+                'v' => print_path = true,
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    if at >= argv.len() {
+        return 0i32
+    }
+    let name: str = argv[at].clone()
+    let path: Option<str> = find_external(name.clone())
+    if print_path {
+        match path {
+            .Some(found) => {
+                shell.eval.write_stream(io.stdout, "${found}\n")
+                return 0i32
+            }
+            .None => return 127i32,
+        }
+    }
+    if silent {
+        return match path {
+            .Some(_) => 0i32,
+            .None => 127i32,
+        }
+    }
+    shell.eval.run_external(mut sh, argv.slice(at, argv.len()), io)
+}
+
+priv fn builtin_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let inner: Vec<str> = argv.slice(1u64, argv.len())
+    if is_builtin(inner[0].clone()) {
+        if run(mut sh, inner.clone(), io) is .Some(code) {
+            return code
+        }
+    }
+    if shell.eval.text_builtin(inner.clone(), io) is .Some(code) {
+        return code
+    }
+    shell.eval.write_stream(io.stderr, "brash: Unknown builtin: ${inner[0].clone()}\n")
+    127i32
+}
+
+// ---------------------------------------------------------------------------
+// type and functions
+
+priv fn builtin_type(sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Env } {
+    let quiet: bool = false
+    let type_only: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'q' => quiet = true,
+                't' => type_only = true,
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    let missing: bool = false
+    for i in at..argv.len() {
+        let name: str = argv[i].clone()
+        let kind: str = if is_builtin(name.clone()) || is_keyword(name.clone()) {
+            "builtin"
+        } else if sh.functions.contains(name.clone()) {
+            "function"
+        } else if find_external(name.clone()) is .Some(_) {
+            "file"
+        } else {
+            ""
+        }
+        if kind.is_empty() {
+            missing = true
+            if !quiet {
+                shell.eval.write_stream(io.stderr, "type: Could not find '${name}'\n")
+            }
+            continue
+        }
+        if quiet || type_only {
+            if type_only && !quiet {
+                shell.eval.write_stream(io.stdout, "${kind}\n")
+            }
+            continue
+        }
+        if kind == "file" {
+            let path: str = find_external(name.clone()) ?? ""
+            shell.eval.write_stream(io.stdout, "${name} is ${path}\n")
+        } else {
+            shell.eval.write_stream(io.stdout, "${name} is a ${kind}\n")
+        }
+    }
+    if missing { 1i32 } else { 0i32 }
+}
+
+priv fn builtin_functions(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let names_only: bool = false
+    let quiet: bool = false
+    let erase: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'n' => names_only = true,
+                'q' => quiet = true,
+                'e' => erase = true,
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    if erase {
+        for i in at..argv.len() {
+            let _ = sh.functions.remove(argv[i].clone())
+        }
+        return 0i32
+    }
+    if quiet {
+        let all: bool = true
+        for i in at..argv.len() {
+            if !sh.functions.contains(argv[i].clone()) {
+                return 1i32
+            }
+        }
+        let _ = all
+        return 0i32
+    }
+    if at < argv.len() {
+        for i in at..argv.len() {
+            let name: str = argv[i].clone()
+            if sh.functions.contains(name.clone()) {
+                shell.eval.write_stream(io.stdout, "function ${name}\n")
+            } else {
+                shell.eval.write_stream(io.stderr, "functions: Unknown function '${name}'\n")
+                return 1i32
+            }
+        }
+        return 0i32
+    }
+    let names: Vec<str> = []
+    for key in sh.functions.keys_view() {
+        names.push(key.clone())
+    }
+    names.sort()
+    let _ = names_only
+    for name in names {
+        shell.eval.write_stream(io.stdout, "${name}\n")
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// status, read, random and time
+
+priv fn builtin_status(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        shell.eval.write_stream(io.stdout, "This is not a login shell\nJob control: Only on interactive jobs\n")
+        return 0i32
+    }
+    let sub: str = argv[1].clone()
+    if sub == "is-interactive" || sub == "is-login" || sub == "is-block" || sub == "is-breakpoint" {
+        return 1i32
+    }
+    if sub == "is-command-substitution" {
+        return 1i32
+    }
+    if sub == "filename" || sub == "basename" {
+        shell.eval.write_stream(io.stdout, "Standard input\n")
+        return 0i32
+    }
+    if sub == "fish-path" {
+        shell.eval.write_stream(io.stdout, "${shell.job.self_path()}\n")
+        return 0i32
+    }
+    if sub == "fish-pid" {
+        shell.eval.write_stream(io.stdout, "${shell.job.pid()}\n")
+        return 0i32
+    }
+    if sub == "stack-trace" {
+        return 0i32
+    }
+    shell.eval.write_stream(io.stderr, "status: ${sub}: invalid subcommand\n")
+    2i32
+}
+
+priv fn builtin_read(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let scope: Option<shell.Scope> = .None
+    let export: Option<bool> = .None
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'l' => scope = .Some(.Local),
+                'g' => scope = .Some(.Global),
+                'x' => export = .Some(true),
+                'u' => export = .Some(false),
+                's' => (),
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    let names: Vec<str> = if at < argv.len() { argv.slice(at, argv.len()) } else { ["reply"].clone() }
+    let bytes: Vec<u8> = shell.job.read_fd(io.stdin)
+    let had_data: bool = !bytes.is_empty()
+    let raw: str = std.text.from_utf8_lossy(bytes.view_of())
+    let line: str = match find_opt(raw.clone(), "\n") {
+        .Some(nl) => raw[0u64..nl].clone(),
+        .None => raw.clone(),
+    }
+    let words: Vec<str> = split_words(line)
+    for i in 0..names.len() {
+        let value: str = if i + 1u64 == names.len() {
+            std.text.join(words.slice(i, words.len()), " ")
+        } else if i < words.len() {
+            words[i].clone()
+        } else {
+            ""
+        }
+        shell.Shell.set(mut sh, names[i].clone(), [value], scope, export)
+    }
+    if had_data { 0i32 } else { 1i32 }
+}
+
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        while i < text.len() && is_space_byte(text.byte(i)) {
+            i += 1u64
+        }
+        if i >= text.len() {
+            break
+        }
+        let start: u64 = i
+        while i < text.len() && !is_space_byte(text.byte(i)) {
+            i += 1u64
+        }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn builtin_random(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        let n: i32 = shell.job.random_below(32768i32)
+        shell.eval.write_stream(io.stdout, "${n}\n")
+        return 0i32
+    }
+    if argv[1] == "choice" {
+        if argv.len() < 3u64 {
+            shell.eval.write_stream(io.stderr, "random: No items to choose from\n")
+            return 1i32
+        }
+        let picked: i32 = shell.job.random_below((argv.len() - 2u64).to_i32())
+        shell.eval.write_stream(io.stdout, "${argv[2u64 + picked.to_u64()]}\n")
+        return 0i32
+    }
+    if argv.len() == 2u64 {
+        shell.job.random_seed(shell.eval.int_or(argv[1].clone(), 1i64).to_i32())
+        return 0i32
+    }
+    let start: i64 = shell.eval.int_or(argv[1].clone(), 0i64)
+    let step: i64 = if argv.len() >= 4u64 { shell.eval.int_or(argv[2].clone(), 1i64) } else { 1i64 }
+    let end: i64 = if argv.len() >= 4u64 {
+        shell.eval.int_or(argv[3].clone(), start)
+    } else {
+        shell.eval.int_or(argv[2].clone(), start)
+    }
+    if step == 0i64 || end <= start {
+        shell.eval.write_stream(io.stderr, "random: END must be greater than START\n")
+        return 2i32
+    }
+    let count: i64 = (end - start) / step + 1i64
+    let picked: i32 = shell.job.random_below(count.to_i32())
+    shell.eval.write_stream(io.stdout, "${start + picked.to_i64() * step}\n")
+    0i32
+}
+
+priv fn builtin_time(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.len() < 2u64 {
+        shell.eval.write_stream(io.stderr, "Executed in 0 micros\n")
+        return 0i32
+    }
+    let script: str = std.text.join(argv.slice(1u64, argv.len()), " ")
+    let parsed: lang.Parsed = lang.parse(script)
+    if !parsed.errors.is_empty() {
+        shell.eval.write_stream(io.stderr, "${parsed.errors[0].message}\n")
+        return 1i32
+    }
+    let started: u64 = std.perf.now_ns()
+    let code: i32 = shell.eval.run_block(mut sh, parsed.block, io)
+    let elapsed: u64 = std.perf.now_ns() - started
+    shell.eval.write_stream(io.stderr, "\nExecuted in ${elapsed / 1000u64} micros\n")
+    code
+}
+
+// ---------------------------------------------------------------------------
+// ulimit and umask
+
+priv fn ulimit_code(letter: u8) -> Option<i32> {
+    match letter {
+        'c' => .Some(0i32),
+        'd' => .Some(1i32),
+        'e' => .Some(2i32),
+        'f' => .Some(3i32),
+        'i' => .Some(4i32),
+        'l' => .Some(5i32),
+        'm' => .Some(6i32),
+        'n' => .Some(7i32),
+        'q' => .Some(8i32),
+        'r' => .Some(9i32),
+        's' => .Some(10i32),
+        't' => .Some(11i32),
+        'u' => .Some(12i32),
+        'v' => .Some(13i32),
+        'y' => .Some(14i32),
+        _ => .None,
+    }
+}
+
+priv fn ulimit_scale(which: i32) -> u64 {
+    if which == 0i32 || which == 1i32 || which == 3i32 || which == 5i32 {
+        return 1024u64
+    }
+    if which == 6i32 || which == 8i32 || which == 10i32 || which == 13i32 {
+        return 1024u64
+    }
+    1u64
+}
+
+priv fn ulimit_name(which: i32) -> str {
+    match which {
+        0i32 => "core file size (kB, -c)",
+        1i32 => "data seg size (kB, -d)",
+        2i32 => "nice priority (-e)",
+        3i32 => "file size (kB, -f)",
+        4i32 => "pending signals (-i)",
+        5i32 => "locked memory (kB, -l)",
+        6i32 => "resident set size (kB, -m)",
+        7i32 => "open files (-n)",
+        8i32 => "POSIX message queues (kB, -q)",
+        9i32 => "realtime priority (-r)",
+        10i32 => "stack size (kB, -s)",
+        11i32 => "cpu time (seconds, -t)",
+        12i32 => "processes (-u)",
+        13i32 => "virtual memory (kB, -v)",
+        _ => "rttime (-y)",
+    }
+}
+
+priv fn ulimit_text(which: i32, hard: bool) -> str needs { shell.job.JobSys } {
+    let raw: Option<u64> = shell.job.rlimit_get(which, hard)
+    match raw {
+        .Some(value) => {
+            let scale: u64 = ulimit_scale(which)
+            "${value / scale}"
+        }
+        .None => "unlimited",
+    }
+}
+
+priv fn builtin_ulimit(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let hard: bool = false
+    let all: bool = false
+    let which: i32 = 3i32
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            let letter: u8 = arg.byte(k)
+            if letter == 72u8 {
+                hard = true
+            } else if letter == 83u8 {
+                hard = false
+            } else if letter == 97u8 {
+                all = true
+            } else {
+                match ulimit_code(letter) {
+                    .Some(code) => which = code,
+                    .None => {
+                        shell.eval.write_stream(io.stderr, "ulimit: ${arg}: unknown option\n")
+                        return 2i32
+                    }
+                }
+            }
+        }
+        at += 1u64
+    }
+    if all {
+        for code in 0..15u64 {
+            let which_code: i32 = code.to_i32()
+            shell.eval.write_stream(io.stdout, "${ulimit_name(which_code)} ${ulimit_text(which_code, hard)}\n")
+        }
+        return 0i32
+    }
+    if at < argv.len() {
+        let text: str = argv[at].clone()
+        let value: i64 = if text == "unlimited" {
+            -1i64
+        } else {
+            shell.eval.int_or(text, 0i64)
+        }
+        let raw: i64 = if value < 0i64 { -1i64 } else { value * ulimit_scale(which).to_i64() }
+        let err: i32 = shell.job.rlimit_set(which, hard, raw)
+        if err != 0i32 {
+            shell.eval.write_stream(io.stderr, "ulimit: Permission denied when changing resource\n")
+            return 1i32
+        }
+        return 0i32
+    }
+    shell.eval.write_stream(io.stdout, "${ulimit_text(which, hard)}\n")
+    0i32
+}
+
+priv fn builtin_umask(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let symbolic: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if !arg.starts_with("-") || arg.len() < 2u64 {
+            break
+        }
+        for k in 1..arg.len() {
+            if arg.byte(k) == 83u8 {
+                symbolic = true
+            }
+        }
+        at += 1u64
+    }
+    if at < argv.len() {
+        let mask: Option<i32> = parse_octal(argv[at].clone())
+        let .Some(value) = mask else {
+            shell.eval.write_stream(io.stderr, "umask: invalid mask\n")
+            return 1i32
+        }
+        let _ = shell.job.umask_set(value)
+        return 0i32
+    }
+    let mask: i32 = shell.job.umask_query()
+    let bits: u64 = (mask.to_u64()) & 511u64
+    if symbolic {
+        shell.eval.write_stream(io.stdout, "${symbolic_mask(bits)}\n")
+        return 0i32
+    }
+    shell.eval.write_stream(io.stdout, "${octal_mask(bits)}\n")
+    0i32
+}
+
+priv fn parse_octal(text: str) -> Option<i32> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0u64
+    for k in 0..text.len() {
+        let b: u8 = text.byte(k)
+        if b < 48u8 || b > 55u8 {
+            return .None
+        }
+        value = value * 8u64 + (b - 48u8).to_u64()
+    }
+    .Some(value.to_i32())
+}
+
+priv fn octal_mask(bits: u64) -> str {
+    let digits: str = to_base(bits, 8u64, false)
+    let out: str = ""
+    if digits.len() < 4u64 {
+        for _ in 0..(4u64 - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+priv fn symbolic_mask(bits: u64) -> str {
+    let out: str = ""
+    for cls in 0..3 {
+        let shift: u64 = (2u64 - cls) * 3u64
+        let allowed: u64 = 7u64 - ((bits >> shift) & 7u64)
+        if cls == 0u64 {
+            out.push("u=")
+        } else if cls == 1u64 {
+            out.push(",g=")
+        } else {
+            out.push(",o=")
+        }
+        if allowed & 4u64 != 0u64 {
+            out.push("r")
+        }
+        if allowed & 2u64 != 0u64 {
+            out.push("w")
+        }
+        if allowed & 1u64 != 0u64 {
+            out.push("x")
+        }
+    }
+    out
+}
+
+/// The first executable `name` on `PATH`, or a direct path.
+priv fn find_external(name: str) -> Option<str> needs { std.sys.Env, shell.job.JobSys } {
+    if name.contains("/") {
+        if shell.job.can_access(name.clone(), 1i32) {
+            return .Some(name.clone())
+        }
+        return .None
+    }
+    let path: Option<str> = std.sys.Env.var("PATH")
+    let .Some(entries) = path else { return .None }
+    let parts: Vec<str> = entries.split(":")
+    for dir in parts {
+        let base: str = if dir.is_empty() { "." } else { dir.clone() }
+        let candidate: str = "${base}/${name}"
+        if shell.job.can_access(candidate.clone(), 1i32) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}

@@ -1,0 +1,970 @@
+/// Core fish builtins: the table, flow keys, `set`, `echo` and `printf`.
+/// `test`/`[`, `count`, `contains`, `cd`, `pwd`, `source`, `eval`, `exec`,
+/// `command`, `builtin`, `type`, `functions`, `status`, `read`, `random`,
+/// `time`, `ulimit` and `umask` live in `shell/builtins_core_misc.blood`, split
+/// out only to keep each file under 1,000 lines.
+///
+/// `math` and `string` stay in `shell.eval` until the `builtins-text` card.
+/// Expected strings below were checked with `fish --no-config -c`.
+namespace shell.builtins_core
+
+// ---------------------------------------------------------------------------
+// Table
+
+/// Run a core builtin, or `.None` when the name is not one.
+pub fn run(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    match argv[0].clone() {
+        "set" => .Some(builtin_set(mut sh, argv, io)),
+        "echo" => .Some(builtin_echo(argv, io)),
+        "printf" => .Some(builtin_printf(argv, io)),
+        "count" => .Some(builtin_count(argv, io)),
+        "contains" => .Some(builtin_contains(argv, io)),
+        "test" => .Some(run_test(argv, io, false)),
+        "[" => .Some(run_test(argv, io, true)),
+        "cd" => .Some(builtin_cd(mut sh, argv, io)),
+        "pwd" => .Some(builtin_pwd(argv, io)),
+        "true" => .Some(0i32),
+        "false" => .Some(1i32),
+        "exit" => .Some(builtin_flow(mut sh, .Exit, argv)),
+        "return" => .Some(builtin_flow(mut sh, .Return, argv)),
+        "break" => .Some(builtin_flow(mut sh, .Break, argv)),
+        "continue" => .Some(builtin_flow(mut sh, .Continue, argv)),
+        "source" => .Some(builtin_source(mut sh, argv, io)),
+        "eval" => .Some(builtin_eval(mut sh, argv, io)),
+        "exec" => .Some(builtin_exec(mut sh, argv, io)),
+        "command" => .Some(builtin_command(mut sh, argv, io)),
+        "builtin" => .Some(builtin_builtin(mut sh, argv, io)),
+        "type" => .Some(builtin_type(sh, argv, io)),
+        "functions" => .Some(builtin_functions(mut sh, argv, io)),
+        "status" => .Some(builtin_status(argv, io)),
+        "read" => .Some(builtin_read(mut sh, argv, io)),
+        "random" => .Some(builtin_random(argv, io)),
+        "time" => .Some(builtin_time(mut sh, argv, io)),
+        "ulimit" => .Some(builtin_ulimit(argv, io)),
+        "umask" => .Some(builtin_umask(argv, io)),
+        _ => .None,
+    }
+}
+
+/// Whether `name` is a builtin this shell implements. `math` and `string`
+/// count while they live in `shell.eval`.
+pub fn is_builtin(name: str) -> bool {
+    match name {
+        "set" => true,
+        "echo" => true,
+        "printf" => true,
+        "count" => true,
+        "contains" => true,
+        "test" => true,
+        "[" => true,
+        "cd" => true,
+        "pwd" => true,
+        "true" => true,
+        "false" => true,
+        "exit" => true,
+        "return" => true,
+        "break" => true,
+        "continue" => true,
+        "source" => true,
+        "eval" => true,
+        "exec" => true,
+        "command" => true,
+        "builtin" => true,
+        "type" => true,
+        "functions" => true,
+        "status" => true,
+        "read" => true,
+        "random" => true,
+        "time" => true,
+        "ulimit" => true,
+        "umask" => true,
+        "math" => true,
+        "string" => true,
+        _ => false,
+    }
+}
+
+/// Fish reports the grammar's keywords as builtins too.
+priv fn is_keyword(name: str) -> bool {
+    match name {
+        "if" => true,
+        "else" => true,
+        "end" => true,
+        "for" => true,
+        "while" => true,
+        "switch" => true,
+        "case" => true,
+        "function" => true,
+        "begin" => true,
+        "and" => true,
+        "or" => true,
+        "not" => true,
+        "in" => true,
+        "time" => true,
+        _ => false,
+    }
+}
+
+priv fn builtin_flow(mut sh: shell.Shell, flow: shell.Flow, argv: Vec<str>) -> i32 {
+    sh.flow = flow
+    sh.flow_status = status_of(argv)
+    sh.flow_status
+}
+
+priv fn status_of(argv: Vec<str>) -> i32 {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    let value: i64 = shell.eval.int_or(argv[1].clone(), 0i64)
+    if value < 0i64 {
+        return 0i32
+    }
+    if value > 255i64 {
+        return 255i32
+    }
+    value.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// set
+
+priv struct SetFlags {
+    local: bool,
+    function_scope: bool,
+    global: bool,
+    universal: bool,
+    export: Option<bool>,
+    erase: bool,
+    query: bool,
+    append: bool,
+    prepend: bool,
+    show: bool,
+}
+
+priv fn SetFlags.new() -> SetFlags {
+    SetFlags {
+        local: false,
+        function_scope: false,
+        global: false,
+        universal: false,
+        export: .None,
+        erase: false,
+        query: false,
+        append: false,
+        prepend: false,
+        show: false,
+    }
+}
+
+/// One `name[index]` or `name[from..to]` selector.
+priv struct VarIndex {
+    base: str,
+    from: i64,
+    to: Option<i64>,
+    range: bool,
+}
+
+priv fn builtin_set(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let flags: SetFlags = SetFlags.new()
+    let at: u64 = parse_set_flags(argv.clone(), mut flags, io)
+    if at == 0u64 {
+        return 2i32
+    }
+    if at >= argv.len() {
+        list_vars(sh, io)
+        return 0i32
+    }
+    let name_arg: str = argv[at].clone()
+    let values: Vec<str> = if at + 1u64 < argv.len() { argv.slice(at + 1u64, argv.len()) } else { [] }
+    let scope: Option<shell.Scope> = set_scope(flags.clone())
+    let export: Option<bool> = flags.export
+    let (base, index) = parse_index(name_arg)
+    if flags.show {
+        show_var(sh, base, index, io)
+        return 0i32
+    }
+    if flags.erase {
+        return erase_var(mut sh, base, index)
+    }
+    if flags.query {
+        if exists(sh, base.clone()) {
+            match index {
+                .Some(idx) => {
+                    let vals: Vec<str> = shell.Shell.get(sh, base)
+                    return if index_exists(vals, idx) { 0i32 } else { 1i32 }
+                }
+                .None => return 0i32,
+            }
+        }
+        return 1i32
+    }
+    match index {
+        .Some(idx) => set_index(mut sh, base, idx, values, scope, export, io),
+        .None => {
+            let next: Vec<str> = merge_values(sh, base.clone(), values, flags.append, flags.prepend)
+            shell.Shell.set(mut sh, base, next, scope, export)
+            0i32
+        }
+    }
+}
+
+/// Parse leading flags. Returns the index of the first non-flag word, or 0
+/// after a bad flag.
+priv fn parse_set_flags(argv: Vec<str>, mut flags: SetFlags, io: shell.Io) -> u64 needs { shell.job.JobSys } {
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let arg: str = argv[i].clone()
+        if arg == "--" {
+            return i + 1u64
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            return i
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'l' => flags.local = true,
+                'f' => flags.function_scope = true,
+                'g' => flags.global = true,
+                'U' => flags.universal = true,
+                'x' => flags.export = .Some(true),
+                'u' => flags.export = .Some(false),
+                'e' => flags.erase = true,
+                'q' => flags.query = true,
+                'a' => flags.append = true,
+                'p' => flags.prepend = true,
+                'S' => flags.show = true,
+                _ => {
+                    shell.eval.write_stream(io.stderr, "set: ${arg}: unknown option\n")
+                    return 0u64
+                },
+            }
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn set_scope(flags: SetFlags) -> Option<shell.Scope> {
+    if flags.local {
+        return .Some(.Local)
+    }
+    if flags.function_scope {
+        return .Some(.Function)
+    }
+    if flags.global {
+        return .Some(.Global)
+    }
+    if flags.universal {
+        return .Some(.Universal)
+    }
+    .None
+}
+
+priv fn parse_index(name: str) -> (str, Option<VarIndex>) {
+    let at: Option<u64> = find_opt(name.clone(), "[")
+    if at is .None || !name.ends_with("]") {
+        return (name.clone(), .None)
+    }
+    let open: u64 = at ?? 0u64
+    let base: str = name[0u64..open].clone()
+    let inner: str = name[open + 1u64..name.len() - 1u64].clone()
+    match find_opt(inner.clone(), "..") {
+        .Some(dots) => {
+            let from: i64 = shell.eval.int_or(inner[0u64..dots].clone(), 0i64)
+            let to: i64 = shell.eval.int_or(inner[dots + 2u64..inner.len()].clone(), 0i64)
+            (base, .Some(VarIndex { base: "", from, to: .Some(to), range: true }))
+        }
+        .None => {
+            let only: i64 = shell.eval.int_or(inner, 0i64)
+            (base, .Some(VarIndex { base: "", from: only, to: .None, range: false }))
+        }
+    }
+}
+
+/// A 1-based inclusive index as a 0-based start and exclusive end.
+priv fn index_bounds(values: Vec<str>, idx: VarIndex) -> (i64, i64) {
+    let n: i64 = values.len().to_i64()
+    let start: i64 = if idx.from > 0i64 { idx.from - 1i64 } else { n + idx.from }
+    let end: i64 = match idx.to {
+        .Some(to) => {
+            let at: i64 = if to > 0i64 { to - 1i64 } else { n + to }
+            at
+        }
+        .None => start,
+    }
+    (start, end + 1i64)
+}
+
+priv fn index_exists(values: Vec<str>, idx: VarIndex) -> bool {
+    let (start, end) = index_bounds(values.clone(), idx)
+    start >= 0i64 && start < values.len().to_i64() && end > start && end <= values.len().to_i64()
+}
+
+priv fn erase_var(mut sh: shell.Shell, base: str, index: Option<VarIndex>) -> i32 {
+    if !exists(sh, base.clone()) {
+        return 4i32
+    }
+    match index {
+        .None => {
+            remove_var(mut sh, base)
+            0i32
+        }
+        .Some(idx) => {
+            let values: Vec<str> = shell.Shell.get(sh, base.clone())
+            let (start, end) = index_bounds(values.clone(), idx)
+            if start < 0i64 || start >= values.len().to_i64() {
+                return 0i32
+            }
+            let low: u64 = start.to_u64()
+            let high: u64 = if end > values.len().to_i64() { values.len() } else { end.to_u64() }
+            let next: Vec<str> = []
+            if low > 0u64 {
+                for v in values[0u64..low] {
+                    next.push(v.clone())
+                }
+            }
+            if high < values.len() {
+                for v in values[high..values.len()] {
+                    next.push(v.clone())
+                }
+            }
+            shell.Shell.set(mut sh, base, next, .None, .None)
+            0i32
+        }
+    }
+}
+
+priv fn merge_values(sh: shell.Shell, base: str, values: Vec<str>, append: bool, prepend: bool) -> Vec<str> {
+    if !append && !prepend {
+        return values.clone()
+    }
+    let existing: Vec<str> = shell.Shell.get(sh, base)
+    let out: Vec<str> = []
+    if prepend {
+        for v in values.clone() {
+            out.push(v.clone())
+        }
+        for v in existing {
+            out.push(v.clone())
+        }
+    } else {
+        for v in existing {
+            out.push(v.clone())
+        }
+        for v in values {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv fn set_index(mut sh: shell.Shell, base: str, idx: VarIndex, values: Vec<str>, scope: Option<shell.Scope>, export: Option<bool>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let existing: Vec<str> = shell.Shell.get(sh, base.clone())
+    let (start, end) = index_bounds(existing.clone(), idx)
+    if idx.range {
+        let count: i64 = end - start
+        if count != values.len().to_i64() {
+            shell.eval.write_stream(io.stderr, "set: given ${count} indexes but ${values.len()} values\n")
+            return 2i32
+        }
+        let next: Vec<str> = []
+        if start > 0i64 && start <= existing.len().to_i64() {
+            for v in existing[0u64..start.to_u64()] {
+                next.push(v.clone())
+            }
+        }
+        for v in values.clone() {
+            next.push(v.clone())
+        }
+        if end >= 0i64 && end < existing.len().to_i64() {
+            for v in existing[end.to_u64()..existing.len()] {
+                next.push(v.clone())
+            }
+        }
+        shell.Shell.set(mut sh, base, next, scope, export)
+        return 0i32
+    }
+    if values.len() > 1u64 {
+        shell.eval.write_stream(io.stderr, "set: given 1 indexes but ${values.len()} values\n")
+        return 2i32
+    }
+    let value: str = if values.is_empty() { "" } else { values[0].clone() }
+    let next: Vec<str> = []
+    for v in existing.clone() {
+        next.push(v.clone())
+    }
+    while next.len().to_i64() < start {
+        next.push("")
+    }
+    if start >= 0i64 && start < next.len().to_i64() {
+        next[start.to_u64()] = value
+    } else {
+        next.push(value)
+    }
+    shell.Shell.set(mut sh, base, next, scope, export)
+    0i32
+}
+
+priv fn show_var(sh: shell.Shell, base: str, index: Option<VarIndex>, io: shell.Io) needs { shell.job.JobSys } {
+    let mark: str = "$"
+    let values: Vec<str> = shell.Shell.get(sh, base.clone())
+    let scope: str = var_scope(sh, base.clone())
+    let exported: str = if sh.exported.contains(base.clone()) { "exported" } else { "unexported" }
+    shell.eval.write_stream(io.stdout, "${mark}${base}: set in ${scope} scope, ${exported}, with ${values.len()} elements\n")
+    let (start, end) = match index {
+        .Some(idx) => index_bounds(values.clone(), idx),
+        .None => (0i64, values.len().to_i64()),
+    }
+    let low: u64 = if start < 0i64 { 0u64 } else { start.to_u64() }
+    let high: u64 = if end > values.len().to_i64() { values.len() } else if end < 0i64 { 0u64 } else { end.to_u64() }
+    for i in low..high {
+        shell.eval.write_stream(io.stdout, "${mark}${base}[${i + 1u64}]: |${values[i]}|\n")
+    }
+}
+
+priv fn var_scope(sh: shell.Shell, name: str) -> str {
+    let i: u64 = sh.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sh.scopes[i].contains(name.clone()) {
+            return "local"
+        }
+    }
+    "global"
+}
+
+priv fn list_vars(sh: shell.Shell, io: shell.Io) needs { shell.job.JobSys } {
+    let names: Vec<str> = []
+    for key in sh.vars.keys_view() {
+        names.push(key.clone())
+    }
+    for key in sh.exported.items_view() {
+        if !sh.vars.contains(key.clone()) {
+            names.push(key.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let text: str = std.text.join(shell.Shell.get(sh, name.clone()), " ")
+        shell.eval.write_stream(io.stdout, "${name} ${text}\n")
+    }
+}
+
+priv fn exists(sh: shell.Shell, name: str) -> bool {
+    if name == "status" || name == "pipestatus" || name == "argv" {
+        return true
+    }
+    if !shell.Shell.get(sh, name.clone()).is_empty() {
+        return true
+    }
+    let i: u64 = sh.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sh.scopes[i].contains(name.clone()) {
+            return true
+        }
+    }
+    sh.vars.contains(name)
+}
+
+priv fn remove_var(mut sh: shell.Shell, name: str) {
+    let _ = sh.vars.remove(name.clone())
+    let _ = sh.exported.remove(name.clone())
+    let i: u64 = sh.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = sh.scopes[i].remove(name.clone())
+    }
+}
+
+/// First `needle` in `text`, or `.None`.
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    let found: Result<u64, std.NotFound> = try text.find(needle.clone())
+    match found {
+        .Ok(at) => .Some(at),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// echo and printf
+
+priv fn builtin_echo(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let newline: bool = true
+    let escapes: bool = false
+    let spaces: bool = true
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.len() < 2u64 || !arg.starts_with("-") || arg == "-" {
+            break
+        }
+        for k in 1..arg.len() {
+            match arg.byte(k) {
+                'n' => newline = false,
+                'e' => escapes = true,
+                'E' => escapes = false,
+                's' => spaces = false,
+                _ => (),
+            }
+        }
+        at += 1u64
+    }
+    let out: str = ""
+    let cut: bool = false
+    for i in at..argv.len() {
+        if i > at && spaces {
+            out.push(" ")
+        }
+        if escapes {
+            let piece: EscapeResult = expand_escapes(argv[i].clone())
+            out.push(piece.text)
+            if piece.cut {
+                cut = true
+                break
+            }
+        } else {
+            out.push(argv[i].clone())
+        }
+    }
+    if newline && !cut {
+        out.push("\n")
+    }
+    shell.eval.write_stream(io.stdout, out)
+    0i32
+}
+
+priv struct EscapeResult {
+    text: str,
+    cut: bool,
+}
+
+priv fn expand_escapes(text: str) -> EscapeResult {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b != 92u8 {
+            let start: u64 = i
+            while i < text.len() && text.byte(i) != 92u8 {
+                i += 1u64
+            }
+            out.push(text[start..i].clone())
+            continue
+        }
+        if i + 1u64 >= text.len() {
+            out.push("\\")
+            i += 1u64
+            continue
+        }
+        let e: u8 = text.byte(i + 1u64)
+        i += 2u64
+        match e {
+            'n' => out.push("\n"),
+            't' => out.push("\t"),
+            'r' => out.push("\r"),
+            '\\' => out.push("\\"),
+            'e' => std.text.push_scalar(mut out, 27u32),
+            'a' => std.text.push_scalar(mut out, 7u32),
+            'b' => std.text.push_scalar(mut out, 8u32),
+            'f' => std.text.push_scalar(mut out, 12u32),
+            'v' => std.text.push_scalar(mut out, 11u32),
+            'x' => {
+                let n: Option<u32> = take_hex(text.clone(), mut i, 2u64)
+                std.text.push_scalar(mut out, n ?? 0u32)
+            },
+            'u' => {
+                let n: Option<u32> = take_hex(text.clone(), mut i, 4u64)
+                std.text.push_scalar(mut out, n ?? 0u32)
+            },
+            'c' => return EscapeResult { text: out, cut: true },
+            _ => {
+                out.push("\\")
+                std.text.push_scalar(mut out, e.to_u32())
+            },
+        }
+    }
+    EscapeResult { text: out, cut: false }
+}
+
+priv fn take_hex(text: str, mut at: u64, digits: u64) -> Option<u32> {
+    let value: u32 = 0u32
+    let taken: u64 = 0u64
+    while taken < digits && at < text.len() {
+        let b: u8 = text.byte(at)
+        let d: Option<u32> = hex_value(b)
+        match d {
+            .Some(v) => {
+                value = value * 16u32 + v
+                at += 1u64
+                taken += 1u64
+            }
+            .None => break,
+        }
+    }
+    if taken == 0u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u32())
+    }
+    .None
+}
+
+priv struct FormatSpec {
+    at: u64,
+    conv: u8,
+    width: u64,
+    left: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+    precision: Option<u64>,
+    ok: bool,
+}
+
+priv fn FormatSpec.new() -> FormatSpec {
+    FormatSpec {
+        at: 0u64,
+        conv: 0u8,
+        width: 0u64,
+        left: false,
+        zero: false,
+        plus: false,
+        space: false,
+        precision: .None,
+        ok: false,
+    }
+}
+
+priv struct FormatPass {
+    text: str,
+    used: u64,
+    ok: bool,
+}
+
+priv fn builtin_printf(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        return 1i32
+    }
+    let fmt: str = argv[1].clone()
+    let args: Vec<str> = if argv.len() > 2u64 { argv.slice(2u64, argv.len()) } else { [] }
+    if count_conversions(fmt.clone()) == 0u64 {
+        let once: FormatPass = format_pass(fmt.clone(), args.clone(), 0u64)
+        if !once.ok {
+            shell.eval.write_stream(io.stderr, "brash: printf: invalid conversion\n")
+            return 1i32
+        }
+        shell.eval.write_stream(io.stdout, once.text)
+        return 0i32
+    }
+    let out: str = ""
+    let at: u64 = 0u64
+    loop {
+        let pass: FormatPass = format_pass(fmt.clone(), args.clone(), at)
+        if !pass.ok {
+            shell.eval.write_stream(io.stderr, "brash: printf: invalid conversion\n")
+            return 1i32
+        }
+        out.push(pass.text)
+        at += pass.used
+        if at >= args.len() {
+            break
+        }
+    }
+    shell.eval.write_stream(io.stdout, out)
+    0i32
+}
+
+priv fn count_conversions(fmt: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        if fmt.byte(i) != 37u8 {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < fmt.len() && fmt.byte(i + 1u64) == 37u8 {
+            i += 2u64
+            continue
+        }
+        count += 1u64
+        i += 1u64
+    }
+    count
+}
+
+priv fn format_pass(fmt: str, args: Vec<str>, start: u64) -> FormatPass {
+    let out: str = ""
+    let used: u64 = 0u64
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        if fmt.byte(i) != 37u8 {
+            let seg: u64 = i
+            while i < fmt.len() && fmt.byte(i) != 37u8 {
+                i += 1u64
+            }
+            let literal: EscapeResult = expand_escapes(fmt[seg..i].clone())
+            out.push(literal.text)
+            if literal.cut {
+                break
+            }
+            continue
+        }
+        if i + 1u64 < fmt.len() && fmt.byte(i + 1u64) == 37u8 {
+            out.push("%")
+            i += 2u64
+            continue
+        }
+        let spec: FormatSpec = parse_spec(fmt.clone(), i)
+        if !spec.ok {
+            ok = false
+            break
+        }
+        i = spec.at
+        let arg: str = if start + used < args.len() { args[start + used].clone() } else { "" }
+        used += 1u64
+        let conv: u8 = spec.conv
+        if conv == 115u8 {
+            out.push(pad_text(arg.clone(), spec))
+        } else if conv == 99u8 {
+            out.push(pad_text(first_char(arg.clone()), spec))
+        } else if conv == 100u8 || conv == 105u8 {
+            out.push(format_number(shell.eval.int_or(arg.clone(), 0i64), spec, 10u64, false, true))
+        } else if conv == 117u8 {
+            out.push(format_number(shell.eval.int_or(arg.clone(), 0i64), spec, 10u64, false, false))
+        } else if conv == 120u8 {
+            out.push(format_number(shell.eval.int_or(arg.clone(), 0i64), spec, 16u64, false, false))
+        } else if conv == 88u8 {
+            out.push(format_number(shell.eval.int_or(arg.clone(), 0i64), spec, 16u64, true, false))
+        } else if conv == 111u8 {
+            out.push(format_number(shell.eval.int_or(arg.clone(), 0i64), spec, 8u64, false, false))
+        } else if conv == 102u8 || conv == 70u8 || conv == 101u8 || conv == 103u8 {
+            out.push(format_float(parse_float(arg.clone()), spec))
+        } else {
+            ok = false
+            break
+        }
+    }
+    FormatPass { text: out, used, ok }
+}
+
+priv fn parse_spec(fmt: str, at: u64) -> FormatSpec {
+    let spec: FormatSpec = FormatSpec.new()
+    let i: u64 = at + 1u64
+    let flags: bool = true
+    while flags && i < fmt.len() {
+        match fmt.byte(i) {
+            '-' => spec.left = true,
+            '0' => spec.zero = true,
+            '+' => spec.plus = true,
+            ' ' => spec.space = true,
+            '#' => (),
+            _ => flags = false,
+        }
+        if flags {
+            i += 1u64
+        }
+    }
+    let width: u64 = 0u64
+    while i < fmt.len() && is_digit(fmt.byte(i)) {
+        width = width * 10u64 + (fmt.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    spec.width = width
+    if i < fmt.len() && fmt.byte(i) == '.' {
+        i += 1u64
+        let prec: u64 = 0u64
+        while i < fmt.len() && is_digit(fmt.byte(i)) {
+            prec = prec * 10u64 + (fmt.byte(i) - 48u8).to_u64()
+            i += 1u64
+        }
+        spec.precision = .Some(prec)
+    }
+    if i >= fmt.len() {
+        return spec
+    }
+    spec.conv = fmt.byte(i)
+    spec.at = i + 1u64
+    spec.ok = true
+    spec
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pad_text(text: str, spec: FormatSpec) -> str {
+    if spec.width <= text.len() {
+        return text.clone()
+    }
+    let gap: u64 = spec.width - text.len()
+    let fill: str = ""
+    for _ in 0..gap {
+        fill.push(" ")
+    }
+    if spec.left {
+        "${text}${fill}"
+    } else {
+        "${fill}${text}"
+    }
+}
+
+priv fn first_char(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        std.text.push_scalar(mut out, c)
+        break
+    }
+    out
+}
+
+priv fn parse_float(text: str) -> f64 {
+    let value: Result<f64, std.Malformed> = try std.num.parse_f64(text.clone())
+    match value {
+        .Ok(v) => v,
+        .Err(_) => 0.0,
+    }
+}
+
+priv fn pow10(n: u64) -> u64 {
+    let p: u64 = 1u64
+    for _ in 0..n {
+        p *= 10u64
+    }
+    p
+}
+
+priv fn zero_pad(value: u64, width: u64) -> str {
+    let digits: str = "${value}"
+    let out: str = ""
+    if width > digits.len() {
+        for _ in 0..(width - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+priv fn format_float(value: f64, spec: FormatSpec) -> str {
+    let precision: u64 = match spec.precision {
+        .Some(p) => p,
+        .None => 6u64,
+    }
+    let negative: bool = value < 0.0
+    let magnitude: f64 = if negative { 0.0 - value } else { value }
+    let scale: u64 = pow10(precision)
+    let scaled: f64 = magnitude * scale.to_f64()
+    let rounded: i64 = (scaled + 0.5).to_i64()
+    let whole: u64 = if rounded < 0i64 { 0u64 } else { rounded.to_u64() }
+    let body: str = if precision == 0u64 {
+        "${whole}"
+    } else {
+        "${whole / scale}.${zero_pad(whole % scale, precision)}"
+    }
+    let sign: str = if negative {
+        "-"
+    } else if spec.plus {
+        "+"
+    } else if spec.space {
+        " "
+    } else {
+        ""
+    }
+    apply_width(sign, body, spec)
+}
+
+priv fn format_number(value: i64, spec: FormatSpec, base: u64, upper: bool, signed: bool) -> str {
+    let negative: bool = signed && value < 0i64
+    let magnitude: u64 = if negative {
+        (0i64 - value).to_u64()
+    } else if value < 0i64 {
+        0u64
+    } else {
+        value.to_u64()
+    }
+    let digits: str = to_base(magnitude, base, upper)
+    let precision: u64 = match spec.precision {
+        .Some(p) => p,
+        .None => 0u64,
+    }
+    let body: str = if precision > digits.len() {
+        "${zero_pad(magnitude, precision)}"
+    } else {
+        digits
+    }
+    let sign: str = if negative {
+        "-"
+    } else if signed && spec.plus {
+        "+"
+    } else if signed && spec.space {
+        " "
+    } else {
+        ""
+    }
+    apply_width(sign, body, spec)
+}
+
+priv fn apply_width(sign: str, body: str, spec: FormatSpec) -> str {
+    let raw: str = "${sign}${body}"
+    if spec.width <= raw.len() {
+        return raw
+    }
+    let gap: u64 = spec.width - raw.len()
+    let fill: str = ""
+    for _ in 0..gap {
+        fill.push(if spec.zero && !spec.left { "0" } else { " " })
+    }
+    if spec.left {
+        "${raw}${fill}"
+    } else if spec.zero {
+        "${sign}${fill}${body}"
+    } else {
+        "${fill}${raw}"
+    }
+}
+
+priv fn to_base(value: u64, base: u64, upper: bool) -> str {
+    if value == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let n: u64 = value
+    while n > 0u64 {
+        digits.push((n % base).to_u8())
+        n /= base
+    }
+    let out: str = ""
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d: u8 = digits[i]
+        if d < 10u8 {
+            out.push("${d}")
+        } else if upper {
+            std.text.push_scalar(mut out, (55u8 + d).to_u32())
+        } else {
+            std.text.push_scalar(mut out, (87u8 + d).to_u32())
+        }
+    }
+    out
+}

@@ -1,13 +1,379 @@
-/// Contract tests for `shell.run_builtin`. The `builtins-core` card owns this
-/// file and replaces this placeholder with the full builtin matrix.
+/// Behavior tests for `shell.builtins_core`. Every expected string was checked
+/// with `fish --no-config -c` first.
 namespace shell.builtins_core_tests
 
-test "run_builtin dispatches a known builtin" {
+priv fn memfd_text(fd: i32) -> str needs { shell.job.JobSys } {
+    let _ = shell.job.seek_fd(fd, 0i64)
+    let bytes: Vec<u8> = shell.job.read_fd(fd)
+    let _ = shell.job.close_fd(fd)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Run a script with captured streams and optional stdin text:
+/// returns `(status, stdout, stderr)`.
+priv fn run_script_in(script: str, input: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let in_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(in_fd) = in_made else { return (2i32, "", "") }
+    if !input.is_empty() {
+        let bytes: Vec<u8> = std.bytes.of_str(input.clone())
+        let _ = shell.job.write_fd(in_fd, bytes.view_of())
+    }
+    let _ = shell.job.seek_fd(in_fd, 0i64)
+    let out_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(out_fd) = out_made else { return (2i32, "", "") }
+    let err_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(err_fd) = err_made else { return (2i32, "", "") }
+    let parsed: lang.Parsed = lang.parse(script)
+    let sh: shell.Shell = shell.Shell.new()
+    let io: shell.Io = shell.Io { stdin: in_fd, stdout: out_fd, stderr: err_fd }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    let out: str = memfd_text(out_fd)
+    let err: str = memfd_text(err_fd)
+    let _ = shell.job.close_fd(in_fd)
+    (status, out, err)
+}
+
+priv fn run_script(script: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    run_script_in(script, "")
+}
+
+// ---------------------------------------------------------------------------
+// set
+
+test "set scopes, append, prepend and query" {
     provide { std.sys.Host, shell.job.JobSys } {
-        let sh: shell.Shell = shell.Shell.new()
-        let io: shell.Io = shell.Io { stdin: 0i32, stdout: 1i32, stderr: 2i32 }
-        let argv: Vec<str> = ["set", "-q", "BRASH_UNSET_NAME"]
-        let code: Option<i32> = shell.run_builtin(mut sh, argv, io)
-        assert code is .Some(1i32)
+        let (_s1, out1, _e1) = run_script("set -l a 1 2 3; set -a a 4; set -p a 0; echo $$a")
+        assert out1 == "0 1 2 3 4\n"
+        let (s2, out2, _e2) = run_script("set -q NOPE_NOT_SET; echo $$status")
+        assert s2 == 0i32
+        assert out2 == "1\n"
+        let (_s3, out3, _e3) = run_script("set -q PATH; echo $$status")
+        assert out3 == "0\n"
+        let (_s4, out4, _e4) = run_script("set -lx FOO bar; echo $$FOO")
+        assert out4 == "bar\n"
+    }
+}
+
+test "set indexes assign, erase and query" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("set -l a 1 2 3; set a[2] 9; echo $$a")
+        assert out1 == "1 9 3\n"
+        let (_s2, out2, _e2) = run_script("set -l a 1 2 3; set -e a[2]; echo $$a")
+        assert out2 == "1 3\n"
+        let (_s3, out3, _e3) = run_script("set -l a 1 2; set a[4] 9; echo $$a")
+        assert out3 == "1 2  9\n"
+        let (_s4, out4, _e4) = run_script("set -l a 1; set -q a[2]; echo $$status")
+        assert out4 == "1\n"
+        let (_s5, out5, _e5) = run_script("set -l a 1; set -q a[1]; echo $$status")
+        assert out5 == "0\n"
+        let (_s6, out6, _e6) = run_script("set -l a 1 2; set -e a[9]; echo $$status")
+        assert out6 == "0\n"
+    }
+}
+
+test "set erases a missing variable with status 4" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("set -e NOPE_NOT_SET; echo $$status")
+        assert out == "4\n"
+    }
+}
+
+test "set show reports the variable and its elements" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("set -l a 1 2; set -S a")
+        assert out.contains("set in")
+        assert out.contains("with 2 elements")
+        assert out.contains("a[1]: |1|")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// echo and printf
+
+test "echo joins words and honors -n and -s" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("echo a b c")
+        assert out1 == "a b c\n"
+        let (_s2, out2, _e2) = run_script("echo -n hi; echo there")
+        assert out2 == "hithere\n"
+        let (_s3, out3, _e3) = run_script("echo -s a b")
+        assert out3 == "ab\n"
+        let (_s4, out4, _e4) = run_script("echo -e 'a\\tb'")
+        assert out4 == "a\tb\n"
+    }
+}
+
+test "printf formats strings, numbers and floats" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("printf '%s-%s\\n' a b")
+        assert out1 == "a-b\n"
+        let (_s2, out2, _e2) = run_script("printf '%05d\\n' 42")
+        assert out2 == "00042\n"
+        let (_s3, out3, _e3) = run_script("printf '%.2f\\n' 3.14159")
+        assert out3 == "3.14\n"
+        let (_s4, out4, _e4) = run_script("printf 'x%dy\\n' 3 4")
+        assert out4 == "x3y\nx4y\n"
+        let (_s5, out5, _e5) = run_script("printf '%x %o\\n' 255 8")
+        assert out5 == "ff 10\n"
+        let (_s6, out6, _e6) = run_script("printf '%-4s|\\n' ab")
+        assert out6 == "ab  |\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// count, contains and test
+
+test "count reports words or stdin lines" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("count a b c")
+        assert s1 == 0i32
+        assert out1 == "3\n"
+        let (_s2, out2, _e2) = run_script("printf 'a\\nb\\n' | count")
+        assert out2 == "2\n"
+        let (s3, out3, _e3) = run_script("count < /dev/null")
+        assert s3 == 1i32
+        assert out3 == "0\n"
+    }
+}
+
+test "contains finds values and reports indexes" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("contains b a b c; echo $$status")
+        assert out1 == "0\n"
+        let (_s2, out2, _e2) = run_script("contains z a b c; echo $$status")
+        assert out2 == "1\n"
+        let (_s3, out3, _e3) = run_script("contains -i b a b c")
+        assert out3 == "2\n"
+        let (_s4, out4, _e4) = run_script("contains -i z a b c; echo $$status")
+        assert out4 == "1\n"
+    }
+}
+
+test "test handles unary, binary and file checks" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("test -n abc; echo $$status")
+        assert out1 == "0\n"
+        let (_s2, out2, _e2) = run_script("test -z ''; echo $$status")
+        assert out2 == "0\n"
+        let (_s3, out3, _e3) = run_script("test 3 -gt 2; echo $$status")
+        assert out3 == "0\n"
+        let (_s4, out4, _e4) = run_script("test a = a; echo $$status")
+        assert out4 == "0\n"
+        let (_s5, out5, _e5) = run_script("test -e /; echo $$status")
+        assert out5 == "0\n"
+        let (s6, out6, _e6) = run_script("[ -d /tmp ]")
+        assert s6 == 0i32
+        assert out6 == ""
+        let (_s7, out7, _e7) = run_script("test ! -e /brash-no-such-path; echo $$status")
+        assert out7 == "0\n"
+    }
+}
+
+test "test with no arguments returns 2" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("test; echo $$status")
+        assert out == "2\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cd, pwd, true, false and flow
+
+test "pwd prints the working directory" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let cwd: str = shell.job.getcwd()
+        let (_s, out, _e) = run_script("pwd")
+        assert out == "${cwd}\n"
+    }
+}
+
+test "cd changes directory and updates PWD" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-builtins")?
+        let original: str = shell.job.getcwd()
+        let script: str = "cd ${dir.path()}; echo $$PWD"
+        let (_s, out, _e) = run_script(script)
+        let (_restore, _rout, _rerr) = run_script("cd ${original}")
+        assert out == "${dir.path()}\n"
+        std.test.TempDir.close_quiet(move dir)
+    }
+}
+
+test "cd reports a missing directory with status 1" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, err) = run_script("cd /brash-no-such-dir; echo $$status")
+        assert s == 0i32
+        assert out == "1\n"
+        assert !err.is_empty()
+    }
+}
+
+test "true and false set status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("true; echo $$status")
+        assert out1 == "0\n"
+        let (_s2, out2, _e2) = run_script("false; echo $$status")
+        assert out2 == "1\n"
+    }
+}
+
+test "exit and return carry the given status" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("echo before; exit 7")
+        assert s1 == 7i32
+        assert out1 == "before\n"
+        let (_s2, out2, _e2) = run_script("function early; return 3; end; early; echo $$status")
+        assert out2 == "3\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// source, eval, exec, command and builtin
+
+test "eval runs a script in the current shell" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, _e) = run_script("eval 'set -l z 5; echo $$z'")
+        assert out == "5\n"
+        let (_s2, out2, _e2) = run_script("eval set -l q 7; echo $$q")
+        assert out2 == "7\n"
+    }
+}
+
+test "source reads and runs a file" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-source")?
+        let path: str = "${dir.path()}/lang.fish"
+        try { std.sys.write_text(path.clone(), "set -l from_source yes\necho $$from_source\n")? } catch { std.sys.IoError { .. } => () }
+        let (_s, out, _e) = run_script("source ${path}")
+        assert out == "yes\n"
+        std.test.TempDir.close_quiet(move dir)
+    }
+}
+
+test "source of a missing file reports status 1" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, err) = run_script("source /brash-no-such-file; echo $$status")
+        assert out == "1\n"
+        assert !err.is_empty()
+    }
+}
+
+test "exec replaces the shell and runs the command" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, _e) = run_script("exec echo replaced")
+        assert s == 0i32
+        assert out == "replaced\n"
+    }
+}
+
+test "command bypasses builtins and builtin forces them" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("command echo external-echo")
+        assert out1 == "external-echo\n"
+        let (_s2, out2, _e2) = run_script("builtin echo hi")
+        assert out2 == "hi\n"
+    }
+}
+
+test "type names builtins, functions and files" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("type echo")
+        assert out1 == "echo is a builtin\n"
+        let (_s2, out2, _e2) = run_script("function typed; end; type typed")
+        assert out2 == "typed is a function\n"
+        let (_s3, out3, _e3) = run_script("type -t echo")
+        assert out3 == "builtin\n"
+        let (_s4, out4, _e4) = run_script("type -q echo; echo $$status")
+        assert out4 == "0\n"
+        let (_s5, out5, _e5) = run_script("type brash_no_such_command; echo $$status")
+        assert out5 == "1\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// functions, status and read
+
+test "functions lists, queries and erases definitions" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("function mine; end; functions -q mine; echo $$status")
+        assert out1 == "0\n"
+        let (_s2, out2, _e2) = run_script("function mine; end; functions -e mine; functions -q mine; echo $$status")
+        assert out2 == "1\n"
+        let (_s3, out3, _e3) = run_script("function listed; end; functions")
+        assert out3.contains("listed")
+    }
+}
+
+test "status answers interactive and path queries" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("status is-interactive; echo $$status")
+        assert out1 == "1\n"
+        let (_s2, out2, _e2) = run_script("status fish-path")
+        assert !out2.is_empty()
+        let (_s3, _out3, err3) = run_script("status no-such-subcommand; echo $$status")
+        assert !err3.is_empty()
+    }
+}
+
+test "read splits a line into variables" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script_in("read x y; echo [$$x][$$y]", "a b c\n")
+        assert out1 == "[a][b c]\n"
+        let (_s2, out2, _e2) = run_script_in("read -l v; echo [$$v]", "one\ntwo\n")
+        assert out2 == "[one]\n"
+        let (_s3, out3, _e3) = run_script_in("read; echo [$$reply]", "hello\n")
+        assert out3 == "[hello]\n"
+        let (_s4, out4, _e4) = run_script_in("read; echo $$status", "")
+        assert out4 == "1\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// random, time, ulimit and umask
+
+test "random honors a seeded fixed range and choice" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, _e1) = run_script("random 42; random 1 3")
+        let first_in_range: bool = out1 == "1\n" || out1 == "2\n" || out1 == "3\n"
+        assert s1 == 0i32
+        assert first_in_range
+        let (s2, out2, _e2) = run_script("random 42; random 2 2 6")
+        let in_range: bool = out2 == "2\n" || out2 == "4\n" || out2 == "6\n"
+        assert s2 == 0i32
+        assert in_range
+        let (_s3, out3, _e3) = run_script("random 42; random choice alpha")
+        assert out3 == "alpha\n"
+    }
+}
+
+test "time runs the command and reports on stderr" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, err) = run_script("builtin time echo timed")
+        assert s == 0i32
+        assert out == "timed\n"
+        assert !err.is_empty()
+    }
+}
+
+test "ulimit reports the open file limit" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, err) = run_script("ulimit -n")
+        assert s == 0i32
+        assert !out.is_empty()
+        assert err == ""
+    }
+}
+
+test "umask prints the mask and can be changed" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let original: i32 = shell.job.umask_query()
+        let (s, out, err) = run_script("umask 0022; umask")
+        let _ = shell.job.umask_set(original)
+        assert s == 0i32
+        assert out == "0022\n"
+        assert err == ""
+        let (_s2, symbolic, _e2) = run_script("umask 0022; umask -S")
+        let _ = shell.job.umask_set(original)
+        assert symbolic == "u=rwx,g=rx,o=rx\n"
     }
 }

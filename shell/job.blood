@@ -47,6 +47,16 @@ pub extern service JobSys {
     priv fn fd_read(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "brash_fd_read"
     priv fn fd_seek(fd: i32, offset: i64) -> i32 = "brash_fd_seek"
     priv fn fd_close(fd: i32) -> i32 = "brash_fd_close"
+    priv fn umask(mask: i32) -> i32 = "brash_umask"
+    priv fn rlimit_get(which: i32, hard: i32) -> i64 = "brash_rlimit_get"
+    priv fn rlimit_set(which: i32, hard: i32, value: i64) -> i32 = "brash_rlimit_set"
+    priv fn access(@ptr path: [u8], mode: i32) -> i32 = "brash_access"
+    priv fn getcwd(@ptr buf: [u8], len: u64) -> i32 = "brash_getcwd"
+    priv fn isatty(fd: i32) -> i32 = "brash_isatty"
+    priv fn random(max: i32) -> i32 = "brash_random"
+    priv fn random_seed(seed: i32) -> i32 = "brash_random_seed"
+    priv fn pid() -> i32 = "brash_pid"
+    priv fn self_path(@ptr buf: [u8], len: u64) -> i32 = "brash_self_path"
 }
 
 /// Ignore QUIT/TSTP/TTIN/TTOU, remember INT, make this process a group leader,
@@ -191,4 +201,76 @@ pub fn seek_fd(fd: i32, offset: i64) -> i32 needs { JobSys } {
 /// Close an open descriptor. Returns 0 or `-errno`.
 pub fn close_fd(fd: i32) -> i32 needs { JobSys } {
     JobSys.fd_close(fd)
+}
+
+/// The current file mode creation mask.
+pub fn umask_query() -> i32 needs { JobSys } {
+    JobSys.umask(-1i32)
+}
+
+/// Set the mode creation mask; returns the previous mask.
+pub fn umask_set(mask: i32) -> i32 needs { JobSys } {
+    JobSys.umask(mask)
+}
+
+/// A raw resource limit: `.Some(bytes)` or `.None` for unlimited/error.
+pub fn rlimit_get(which: i32, hard: bool) -> Option<u64> needs { JobSys } {
+    let value: i64 = JobSys.rlimit_get(which, if hard { 1i32 } else { 0i32 })
+    if value < 0i64 {
+        return .None
+    }
+    .Some(value.to_u64())
+}
+
+/// Set a raw resource limit; negative means unlimited. Returns 0 or `-errno`.
+pub fn rlimit_set(which: i32, hard: bool, value: i64) -> i32 needs { JobSys } {
+    JobSys.rlimit_set(which, if hard { 1i32 } else { 0i32 }, value)
+}
+
+/// Whether `path` is usable with `mode` (POSIX `R_OK`/`W_OK`/`X_OK`).
+pub fn can_access(path: str, mode: i32) -> bool needs { JobSys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(path)
+    buf.push_byte(0u8)
+    JobSys.access(buf.view_of(), mode) == 0i32
+}
+
+/// The current working directory, or `""` when it cannot be read.
+pub fn getcwd() -> str needs { JobSys } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: i32 = JobSys.getcwd(buf, 4096u64)
+    if n <= 0i32 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+}
+
+/// Whether `fd` refers to a terminal.
+pub fn isatty(fd: i32) -> bool needs { JobSys } {
+    JobSys.isatty(fd) != 0i32
+}
+
+/// An integer in `[0, max)`, or 0 when `max` is not positive.
+pub fn random_below(max: i32) -> i32 needs { JobSys } {
+    JobSys.random(max)
+}
+
+/// Seed the `random` engine.
+pub fn random_seed(seed: i32) needs { JobSys } {
+    let _ = JobSys.random_seed(seed)
+}
+
+/// This process's id.
+pub fn pid() -> u32 needs { JobSys } {
+    JobSys.pid().to_u32()
+}
+
+/// The running executable's path, or `"brash"`.
+pub fn self_path() -> str needs { JobSys } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: i32 = JobSys.self_path(buf, 4096u64)
+    if n <= 0i32 {
+        return "brash"
+    }
+    std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
 }
