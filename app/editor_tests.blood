@@ -1,0 +1,639 @@
+/// Behavior tests for `app.editor`, the pure line-editor buffer.
+///
+/// Fish 3.7 supplied the word motion and word kill expectations through an
+/// interactive PTY (`fish --no-config -i`): words are alphanumeric runs, so
+/// `_`, `-`, `.`, `/`, `?` separate them. Everything here runs without a
+/// terminal, a filesystem or a clock: the buffer is pure.
+namespace app.editor_tests
+
+priv fn open(text: str) -> app.editor.Editor {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, text)
+    app.editor.Editor.checkpoint(mut ed)
+    ed
+}
+
+priv fn content(ed: app.editor.Editor) -> str {
+    app.editor.Editor.text(ed)
+}
+
+priv fn pos(ed: app.editor.Editor) -> u64 {
+    app.editor.Editor.cursor(ed)
+}
+
+priv fn grapheme_ok(ed: app.editor.Editor) -> bool {
+    let text: str = content(ed)
+    let cursor: u64 = pos(ed)
+    text.is_char_boundary(cursor)
+}
+
+// Cursor and insertion.
+
+test "a new editor is empty with the cursor at zero" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    assert content(ed) == ""
+    assert pos(ed) == 0u64
+}
+
+test "insert appends text and moves the cursor" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "abc")
+    assert content(ed) == "abc"
+    assert pos(ed) == 3u64
+}
+
+test "insert splits the buffer at the cursor" {
+    let ed: app.editor.Editor = open("ad")
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    app.editor.Editor.insert(mut ed, "bc")
+    assert content(ed) == "abcd"
+    assert pos(ed) == 3u64
+}
+
+test "insert accepts newlines for a multi-line buffer" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "ab\ncd")
+    assert content(ed) == "ab\ncd"
+    assert pos(ed) == 5u64
+    assert app.editor.Editor.line_start(ed) == 3u64
+    assert app.editor.Editor.line_end(ed) == 5u64
+}
+
+test "set_cursor refuses offsets past the buffer" {
+    let ed: app.editor.Editor = open("abc")
+    assert app.editor.Editor.set_cursor(mut ed, 4u64) == false
+    assert pos(ed) == 3u64
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+}
+
+test "set_cursor refuses a byte inside a code point" {
+    let ed: app.editor.Editor = open("éx")
+    assert app.editor.Editor.set_cursor(mut ed, 1u64) == false
+    assert pos(ed) == 3u64
+}
+
+test "set_cursor snaps inside a grapheme cluster to its start" {
+    let ed: app.editor.Editor = open("e\u{0301}x")
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    assert pos(ed) == 0u64
+    assert content(ed) == "e\u{0301}x"
+}
+
+// Grapheme cursor.
+
+test "backspace removes one grapheme" {
+    let ed: app.editor.Editor = open("ab")
+    let removed: Option<str> = app.editor.Editor.delete_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == "b",
+        .None => assert false,
+    }
+    assert content(ed) == "a"
+    assert pos(ed) == 1u64
+}
+
+test "backspace at the start does nothing" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    assert app.editor.Editor.delete_backward(mut ed).is_none()
+    assert content(ed) == ""
+}
+
+test "backspace removes a combining mark with its base" {
+    let family: str = "e\u{0301}"
+    let ed: app.editor.Editor = open("${family}x")
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    let removed: Option<str> = app.editor.Editor.delete_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == family,
+        .None => assert false,
+    }
+    assert content(ed) == "x"
+    assert pos(ed) == 0u64
+}
+
+test "right movement crosses a combining cluster as one grapheme" {
+    let ed: app.editor.Editor = open("e\u{0301}x")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.move_right(mut ed)
+    assert pos(ed) == 3u64
+    assert grapheme_ok(ed)
+}
+
+test "backspace removes a ZWJ emoji sequence as one grapheme" {
+    let family: str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    let ed: app.editor.Editor = open("${family}x")
+    assert app.editor.Editor.set_cursor(mut ed, 18u64)
+    let removed: Option<str> = app.editor.Editor.delete_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == family,
+        .None => assert false,
+    }
+    assert content(ed) == "x"
+    assert pos(ed) == 0u64
+}
+
+test "backspace removes a flag pair as one grapheme" {
+    let flag: str = "\u{1F1FA}\u{1F1F8}"
+    let ed: app.editor.Editor = open("${flag}x")
+    assert app.editor.Editor.set_cursor(mut ed, 8u64)
+    let removed: Option<str> = app.editor.Editor.delete_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == flag,
+        .None => assert false,
+    }
+    assert content(ed) == "x"
+}
+
+test "forward delete removes the grapheme after the cursor" {
+    let ed: app.editor.Editor = open("ab")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    let removed: Option<str> = app.editor.Editor.delete_forward(mut ed)
+    match removed {
+        .Some(text) => assert text == "a",
+        .None => assert false,
+    }
+    assert content(ed) == "b"
+    assert pos(ed) == 0u64
+}
+
+test "forward delete at the end does nothing" {
+    let ed: app.editor.Editor = open("ab")
+    assert app.editor.Editor.delete_forward(mut ed).is_none()
+    assert content(ed) == "ab"
+}
+
+// Movement.
+
+test "left and right stop at the buffer ends" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    assert app.editor.Editor.move_left(mut ed) == false
+    app.editor.Editor.insert(mut ed, "a")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.move_left(mut ed) == false
+    assert app.editor.Editor.move_right(mut ed)
+    assert pos(ed) == 1u64
+    assert app.editor.Editor.move_right(mut ed) == false
+}
+
+test "word movement left follows fish's alnum words" {
+    let ed: app.editor.Editor = open("foo bar_baz qux")
+    assert pos(ed) == 15u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 12u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 8u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 4u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 0u64
+    assert app.editor.Editor.move_word_left(mut ed) == false
+}
+
+test "word movement left skips punctuation runs" {
+    let ed: app.editor.Editor = open("alpha-beta/gamma.delta")
+    assert pos(ed) == 22u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 17u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 11u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 6u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 0u64
+}
+
+test "word movement right stops at word ends" {
+    let ed: app.editor.Editor = open("foo bar baz")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 3u64
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 7u64
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 11u64
+    assert app.editor.Editor.move_word_right(mut ed) == false
+}
+
+test "word movement right skips a separator from the cursor" {
+    let ed: app.editor.Editor = open("foo.bar")
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 7u64
+}
+
+test "a non-ASCII letter stays part of its word" {
+    let ed: app.editor.Editor = open("héllo wörld")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 6u64
+    assert app.editor.Editor.move_word_right(mut ed)
+    assert pos(ed) == 13u64
+    assert app.editor.Editor.move_word_left(mut ed)
+    assert pos(ed) == 7u64
+}
+
+test "line start and end ignore the newline" {
+    let ed: app.editor.Editor = open("ab\ncd")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.line_start(ed) == 0u64
+    assert app.editor.Editor.line_end(ed) == 2u64
+    assert app.editor.Editor.move_line_end(mut ed)
+    assert pos(ed) == 2u64
+    assert app.editor.Editor.move_line_start(mut ed)
+    assert pos(ed) == 0u64
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    assert app.editor.Editor.line_start(ed) == 3u64
+    assert app.editor.Editor.line_end(ed) == 5u64
+    assert app.editor.Editor.column(ed) == 0u64
+}
+
+test "vertical moves keep the column and clamp short lines" {
+    let ed: app.editor.Editor = open("abcdef\nab\nabcdef")
+    assert pos(ed) == 16u64
+    assert app.editor.Editor.move_line_up(mut ed)
+    assert pos(ed) == 9u64
+    assert app.editor.Editor.column(ed) == 2u64
+    assert app.editor.Editor.move_line_up(mut ed)
+    assert pos(ed) == 6u64
+    assert app.editor.Editor.column(ed) == 6u64
+    assert app.editor.Editor.move_line_down(mut ed)
+    assert pos(ed) == 9u64
+    assert app.editor.Editor.move_line_down(mut ed)
+    assert pos(ed) == 16u64
+}
+
+test "vertical moves stop at the first and last line" {
+    let ed: app.editor.Editor = open("\nab")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    assert app.editor.Editor.move_line_up(mut ed) == false
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    assert app.editor.Editor.move_line_down(mut ed) == false
+}
+
+// Word deletes.
+
+test "delete word backward takes the word and whitespace before the cursor" {
+    let ed: app.editor.Editor = open("foo bar ")
+    let removed: Option<str> = app.editor.Editor.delete_word_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == "bar ",
+        .None => assert false,
+    }
+    assert content(ed) == "foo "
+    assert pos(ed) == 4u64
+}
+
+test "delete word backward leaves the separator before the word" {
+    let ed: app.editor.Editor = open("foo.bar")
+    let removed: Option<str> = app.editor.Editor.delete_word_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == "bar",
+        .None => assert false,
+    }
+    assert content(ed) == "foo."
+}
+
+test "delete word backward includes trailing punctuation" {
+    let ed: app.editor.Editor = open("foo.bar.")
+    let removed: Option<str> = app.editor.Editor.delete_word_backward(mut ed)
+    match removed {
+        .Some(text) => assert text == "bar.",
+        .None => assert false,
+    }
+    assert content(ed) == "foo."
+}
+
+test "delete word forward removes the next word only" {
+    let ed: app.editor.Editor = open("foo bar")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    let removed: Option<str> = app.editor.Editor.delete_word_forward(mut ed)
+    match removed {
+        .Some(text) => assert text == "foo",
+        .None => assert false,
+    }
+    assert content(ed) == " bar"
+    assert pos(ed) == 0u64
+}
+
+test "delete word forward skips the separator first" {
+    let ed: app.editor.Editor = open("foo bar")
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    let removed: Option<str> = app.editor.Editor.delete_word_forward(mut ed)
+    match removed {
+        .Some(text) => assert text == " bar",
+        .None => assert false,
+    }
+    assert content(ed) == "foo"
+}
+
+test "word deletes at the edges do nothing" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    assert app.editor.Editor.delete_word_backward(mut ed).is_none()
+    assert app.editor.Editor.delete_word_forward(mut ed).is_none()
+}
+
+// Kill ring.
+
+test "kill backward drops a grapheme on the ring and yank restores it" {
+    let ed: app.editor.Editor = open("ab")
+    let killed: Option<str> = app.editor.Editor.kill_backward(mut ed)
+    match killed {
+        .Some(text) => assert text == "b",
+        .None => assert false,
+    }
+    assert content(ed) == "a"
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring.len() == 1u64
+    assert ring[0] == "b"
+    let yanked: Option<str> = app.editor.Editor.yank(mut ed)
+    match yanked {
+        .Some(text) => assert text == "b",
+        .None => assert false,
+    }
+    assert content(ed) == "ab"
+    assert pos(ed) == 2u64
+}
+
+test "kill word backward and forward put words on the ring" {
+    let ed: app.editor.Editor = open("foo bar")
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    let backward: Option<str> = app.editor.Editor.kill_word_backward(mut ed)
+    match backward {
+        .Some(text) => assert text == "foo",
+        .None => assert false,
+    }
+    assert content(ed) == " bar"
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring[0] == "foo"
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    let forward: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match forward {
+        .Some(text) => assert text == "bar",
+        .None => assert false,
+    }
+    assert content(ed) == " "
+}
+
+test "kill range takes the whole range and moves the cursor to its start" {
+    let ed: app.editor.Editor = open("abcde")
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    let killed: Option<str> = app.editor.Editor.kill_range(mut ed, 1u64, 3u64)
+    match killed {
+        .Some(text) => assert text == "bc",
+        .None => assert false,
+    }
+    assert content(ed) == "ade"
+    assert pos(ed) == 1u64
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring[0] == "bc"
+}
+
+test "adjacent kills merge into one ring entry like fish" {
+    let ed: app.editor.Editor = open("abcd")
+    assert app.editor.Editor.set_cursor(mut ed, 2u64)
+    let forward: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match forward {
+        .Some(text) => assert text == "cd",
+        .None => assert false,
+    }
+    let backward: Option<str> = app.editor.Editor.kill_word_backward(mut ed)
+    match backward {
+        .Some(text) => assert text == "ab",
+        .None => assert false,
+    }
+    assert content(ed) == ""
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring.len() == 1u64
+    assert ring[0] == "abcd"
+    let yanked: Option<str> = app.editor.Editor.yank(mut ed)
+    match yanked {
+        .Some(text) => assert text == "abcd",
+        .None => assert false,
+    }
+    assert content(ed) == "abcd"
+}
+
+test "consecutive forward kills append in order" {
+    let ed: app.editor.Editor = open("ab cd")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    let first: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match first {
+        .Some(text) => assert text == "ab",
+        .None => assert false,
+    }
+    let second: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match second {
+        .Some(text) => assert text == " cd",
+        .None => assert false,
+    }
+    assert content(ed) == ""
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring.len() == 1u64
+    assert ring[0] == "ab cd"
+}
+
+test "a gap between kills starts a new ring entry" {
+    let ed: app.editor.Editor = open("a b")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    let first: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match first {
+        .Some(text) => assert text == "a",
+        .None => assert false,
+    }
+    assert content(ed) == " b"
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    let second: Option<str> = app.editor.Editor.kill_word_forward(mut ed)
+    match second {
+        .Some(text) => assert text == "b",
+        .None => assert false,
+    }
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring.len() == 2u64
+    assert ring[0] == "b"
+    assert ring[1] == "a"
+}
+
+test "the kill ring keeps the newest ten kills" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    for i in 0..12u64 {
+        let item: str = "k${i}"
+        app.editor.Editor.push_kill(mut ed, item)
+    }
+    let ring: Vec<str> = app.editor.Editor.kill_ring(ed)
+    assert ring.len() == 10u64
+    assert ring[0] == "k11"
+    assert ring[9] == "k2"
+}
+
+test "yank inserts the newest kill and yank-pop cycles older ones" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.push_kill(mut ed, "one")
+    app.editor.Editor.push_kill(mut ed, "two")
+    let first: Option<str> = app.editor.Editor.yank(mut ed)
+    match first {
+        .Some(text) => assert text == "two",
+        .None => assert false,
+    }
+    assert content(ed) == "two"
+    let second: Option<str> = app.editor.Editor.yank_pop(mut ed)
+    match second {
+        .Some(text) => assert text == "one",
+        .None => assert false,
+    }
+    assert content(ed) == "one"
+    assert pos(ed) == 3u64
+    let third: Option<str> = app.editor.Editor.yank_pop(mut ed)
+    match third {
+        .Some(text) => assert text == "two",
+        .None => assert false,
+    }
+    assert content(ed) == "two"
+}
+
+test "yank-pop without a yank does nothing" {
+    let ed: app.editor.Editor = open("abc")
+    app.editor.Editor.push_kill(mut ed, "z")
+    assert app.editor.Editor.yank_pop(mut ed).is_none()
+    assert content(ed) == "abc"
+}
+
+test "yanking twice inserts two copies" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.push_kill(mut ed, "ab")
+    let _ = app.editor.Editor.yank(mut ed)
+    let _ = app.editor.Editor.yank(mut ed)
+    assert content(ed) == "abab"
+}
+
+test "kill to line end removes the rest of the line" {
+    let ed: app.editor.Editor = open("ab\ncd")
+    assert app.editor.Editor.set_cursor(mut ed, 0u64)
+    let killed: Option<str> = app.editor.Editor.kill_to_line_end(mut ed)
+    match killed {
+        .Some(text) => assert text == "ab",
+        .None => assert false,
+    }
+    assert content(ed) == "\ncd"
+}
+
+test "kill to line end at the line end joins the next line" {
+    let ed: app.editor.Editor = open("ab\ncd")
+    assert app.editor.Editor.set_cursor(mut ed, 2u64)
+    let killed: Option<str> = app.editor.Editor.kill_to_line_end(mut ed)
+    match killed {
+        .Some(text) => assert text == "\n",
+        .None => assert false,
+    }
+    assert content(ed) == "abcd"
+    assert pos(ed) == 2u64
+}
+
+test "kill to line start removes back to the line start" {
+    let ed: app.editor.Editor = open("ab\ncd")
+    assert app.editor.Editor.set_cursor(mut ed, 4u64)
+    let killed: Option<str> = app.editor.Editor.kill_to_line_start(mut ed)
+    match killed {
+        .Some(text) => assert text == "c",
+        .None => assert false,
+    }
+    assert content(ed) == "ab\nd"
+}
+
+test "kill to line start at the line start joins the previous line" {
+    let ed: app.editor.Editor = open("ab\ncd")
+    assert app.editor.Editor.set_cursor(mut ed, 3u64)
+    let killed: Option<str> = app.editor.Editor.kill_to_line_start(mut ed)
+    match killed {
+        .Some(text) => assert text == "\n",
+        .None => assert false,
+    }
+    assert content(ed) == "abcd"
+    assert pos(ed) == 2u64
+}
+
+// Undo and redo.
+
+test "typed characters group into one undo step" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "a")
+    app.editor.Editor.insert(mut ed, "b")
+    app.editor.Editor.insert(mut ed, "c")
+    assert content(ed) == "abc"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == ""
+    assert pos(ed) == 0u64
+    assert app.editor.Editor.undo(mut ed) == false
+    assert app.editor.Editor.redo(mut ed)
+    assert content(ed) == "abc"
+}
+
+test "a checkpoint breaks the undo group" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "ab")
+    app.editor.Editor.checkpoint(mut ed)
+    app.editor.Editor.insert(mut ed, "cd")
+    assert content(ed) == "abcd"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == ""
+}
+
+test "a move breaks the undo group" {
+    let ed: app.editor.Editor = open("ab")
+    assert app.editor.Editor.move_left(mut ed)
+    app.editor.Editor.insert(mut ed, "X")
+    assert content(ed) == "aXb"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == ""
+}
+
+test "undo restores a deletion" {
+    let ed: app.editor.Editor = open("abc")
+    assert app.editor.Editor.set_cursor(mut ed, 1u64)
+    assert app.editor.Editor.delete_range(mut ed, 1u64, 2u64) == "b"
+    assert content(ed) == "ac"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == "abc"
+    assert pos(ed) == 1u64
+}
+
+test "a new edit clears the redo stack" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "a")
+    assert app.editor.Editor.undo(mut ed)
+    app.editor.Editor.insert(mut ed, "z")
+    assert content(ed) == "z"
+    assert app.editor.Editor.redo(mut ed) == false
+}
+
+test "undo and redo walk several edits" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    app.editor.Editor.insert(mut ed, "ab")
+    app.editor.Editor.checkpoint(mut ed)
+    app.editor.Editor.insert(mut ed, "c")
+    app.editor.Editor.checkpoint(mut ed)
+    let _ = app.editor.Editor.delete_backward(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == "abc"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.undo(mut ed)
+    assert content(ed) == ""
+    assert app.editor.Editor.redo(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.redo(mut ed)
+    assert content(ed) == "abc"
+    assert app.editor.Editor.redo(mut ed)
+    assert content(ed) == "ab"
+    assert app.editor.Editor.redo(mut ed) == false
+}
+
+test "undo and redo at the start do nothing" {
+    let ed: app.editor.Editor = app.editor.Editor.new()
+    assert app.editor.Editor.undo(mut ed) == false
+    assert app.editor.Editor.redo(mut ed) == false
+}

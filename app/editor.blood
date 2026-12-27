@@ -1,0 +1,656 @@
+/// `app.editor`: the pure line-editor buffer behind the interactive REPL.
+///
+/// The buffer owns the commandline text and a grapheme cursor over UTF-8, plus
+/// the edit history the REPL and key bindings drive. It never touches the
+/// terminal or the filesystem: `app.repl`, `app.keys`, `app.paste` and
+/// `app.abbr` call these functions and render/read around them.
+///
+/// Fish 3.7 is the black-box specification for word motion and word kills. Its
+/// words are alphanumeric runs (`iswalnum`), so `_`, `-`, `.`, `/` and `?` are
+/// separators: `fish --no-config -i` with Alt-B moves `foo bar_baz qux` to
+/// `qux`, then `baz`, then `bar`, and Alt-Backspace on `foo bar ` leaves `foo `.
+/// Consecutive typed characters form one undo step; a move, deletion, yank or
+/// `checkpoint` closes the group. Fish 3.7 splits its own first undo of a typed
+/// run off from the rest, so the grouping here is brash's call, not a copy.
+///
+/// Graphemes come from `std.text` (`next_grapheme`, `prev_grapheme`), so a base
+/// letter with combining marks, an emoji ZWJ sequence and a flag pair each move,
+/// delete and insert as one unit.
+namespace app.editor
+
+/// How many kills the ring keeps. Newest first; the oldest falls off.
+priv const KILL_RING_SIZE: u64 = 10u64
+
+/// One reversible buffer change. `at` is the byte offset before the edit.
+priv struct Edit {
+    at: u64,
+    removed: str,
+    inserted: str,
+}
+
+/// The editable commandline. All offsets are byte offsets at grapheme
+/// boundaries; `text` may contain `\n` for a multi-line buffer.
+pub struct Editor {
+    text: str,
+    cursor: u64,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    kills: Vec<str>,
+    open: bool,
+    goal: u64,
+    has_goal: bool,
+    yanked: bool,
+    yank_at: u64,
+    yank_len: u64,
+    kill_index: u64,
+    last_kill: bool,
+    kill_anchor: u64,
+}
+
+pub fn Editor.new() -> Editor {
+    Editor {
+        text: "",
+        cursor: 0u64,
+        undo: [],
+        redo: [],
+        kills: [],
+        open: false,
+        goal: 0u64,
+        has_goal: false,
+        yanked: false,
+        yank_at: 0u64,
+        yank_len: 0u64,
+        kill_index: 0u64,
+        last_kill: false,
+        kill_anchor: 0u64,
+    }
+}
+
+/// The current buffer, newlines included.
+pub fn Editor.text(ed: Editor) -> str {
+    ed.text.clone()
+}
+
+/// The cursor as a byte offset at a grapheme boundary.
+pub fn Editor.cursor(ed: Editor) -> u64 {
+    ed.cursor
+}
+
+/// The grapheme column of the cursor within its line.
+pub fn Editor.column(ed: Editor) -> u64 {
+    let start: u64 = line_start_at(ed.text, ed.cursor)
+    graphemes_between(ed.text, start, ed.cursor)
+}
+
+/// Byte offset where the cursor's line starts.
+pub fn Editor.line_start(ed: Editor) -> u64 {
+    line_start_at(ed.text, ed.cursor)
+}
+
+/// Byte offset of the newline that ends the cursor's line, or the buffer end.
+pub fn Editor.line_end(ed: Editor) -> u64 {
+    line_end_at(ed.text, ed.cursor)
+}
+
+/// Every kill, newest first.
+pub fn Editor.kill_ring(ed: Editor) -> Vec<str> {
+    ed.kills.clone()
+}
+
+/// Close the current undo group and forget yank/vertical-move state.
+pub fn Editor.checkpoint(mut ed: Editor) {
+    settle(mut ed)
+}
+
+// Cursor placement.
+
+pub fn Editor.set_cursor(mut ed: Editor, at: u64) -> bool {
+    if at > ed.text.len() || !ed.text.is_char_boundary(at) {
+        return false
+    }
+    let target: u64 = at
+    while target > 0u64 && !is_grapheme_boundary(ed.text, target) {
+        target = std.text.prev_grapheme(ed.text, target)
+    }
+    ed.cursor = target
+    settle(mut ed)
+    true
+}
+
+// Insertion.
+
+pub fn Editor.insert(mut ed: Editor, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let at: u64 = ed.cursor
+    let grouped: bool = false
+    if ed.open && !ed.undo.is_empty() {
+        let i: u64 = ed.undo.len() - 1u64
+        let top: Edit = ed.undo.get_cloned(i) ?? Edit { at: 0u64, removed: "", inserted: "" }
+        if top.removed.is_empty() && top.at + top.inserted.len() == at {
+            let _ = ed.undo.try_pop()
+            let joined: str = "${top.inserted}${text}"
+            ed.undo.push(Edit { at: top.at, removed: "", inserted: joined })
+            grouped = true
+        }
+    }
+    if !grouped {
+        ed.undo.push(Edit { at: at, removed: "", inserted: text.clone() })
+    }
+    let old: str = ed.text.clone()
+    ed.text = splice(old, at, at, text.clone())
+    ed.cursor = at + text.len()
+    ed.redo.clear()
+    ed.open = true
+    ed.has_goal = false
+    ed.yanked = false
+    ed.last_kill = false
+}
+
+// Deletion. Every range delete records one undo step and places the cursor at
+// the start of the removed range.
+
+pub fn Editor.delete_range(mut ed: Editor, from: u64, to: u64) -> str {
+    if from >= to || to > ed.text.len() || !ed.text.is_char_boundary(from) || !ed.text.is_char_boundary(to) {
+        return ""
+    }
+    let removed: str = ed.text[from..to].clone()
+    let old: str = ed.text.clone()
+    ed.text = splice(old, from, to, "")
+    ed.undo.push(Edit { at: from, removed: removed.clone(), inserted: "" })
+    ed.redo.clear()
+    ed.cursor = from
+    ed.open = false
+    ed.has_goal = false
+    ed.yanked = false
+    ed.last_kill = false
+    removed
+}
+
+pub fn Editor.delete_backward(mut ed: Editor) -> Option<str> {
+    if ed.cursor == 0u64 {
+        return .None
+    }
+    let at: u64 = std.text.prev_grapheme(ed.text, ed.cursor)
+    let removed: str = Editor.delete_range(mut ed, at, ed.cursor)
+    if removed.is_empty() {
+        return .None
+    }
+    .Some(removed)
+}
+
+pub fn Editor.delete_forward(mut ed: Editor) -> Option<str> {
+    if ed.cursor >= ed.text.len() {
+        return .None
+    }
+    let to: u64 = std.text.next_grapheme(ed.text, ed.cursor)
+    let removed: str = Editor.delete_range(mut ed, ed.cursor, to)
+    if removed.is_empty() {
+        return .None
+    }
+    .Some(removed)
+}
+
+pub fn Editor.delete_word_backward(mut ed: Editor) -> Option<str> {
+    let at: u64 = word_backward_at(ed.text, ed.cursor)
+    if at == ed.cursor {
+        return .None
+    }
+    let removed: str = Editor.delete_range(mut ed, at, ed.cursor)
+    if removed.is_empty() {
+        return .None
+    }
+    .Some(removed)
+}
+
+pub fn Editor.delete_word_forward(mut ed: Editor) -> Option<str> {
+    let to: u64 = word_forward_at(ed.text, ed.cursor)
+    if to == ed.cursor {
+        return .None
+    }
+    let removed: str = Editor.delete_range(mut ed, ed.cursor, to)
+    if removed.is_empty() {
+        return .None
+    }
+    .Some(removed)
+}
+
+// Kills put the removed text on the ring; plain deletes do not. A kill that
+// continues the previous kill at the same point merges into one entry, as fish
+// does: kill `cd` forward, then `ab` backward, and yank gives `abcd`.
+
+pub fn Editor.push_kill(mut ed: Editor, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let next: Vec<str> = []
+    next.push(text.clone())
+    for i in 0..ed.kills.len() {
+        if next.len() >= KILL_RING_SIZE {
+            break
+        }
+        next.push(ed.kills[i].clone())
+    }
+    ed.kills = next
+}
+
+pub fn Editor.kill_range(mut ed: Editor, from: u64, to: u64) -> Option<str> {
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_backward(mut ed: Editor) -> Option<str> {
+    if ed.cursor == 0u64 {
+        return .None
+    }
+    let from: u64 = std.text.prev_grapheme(ed.text, ed.cursor)
+    let to: u64 = ed.cursor
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_forward(mut ed: Editor) -> Option<str> {
+    if ed.cursor >= ed.text.len() {
+        return .None
+    }
+    let from: u64 = ed.cursor
+    let to: u64 = std.text.next_grapheme(ed.text, ed.cursor)
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_word_backward(mut ed: Editor) -> Option<str> {
+    let from: u64 = word_backward_at(ed.text, ed.cursor)
+    if from == ed.cursor {
+        return .None
+    }
+    let to: u64 = ed.cursor
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_word_forward(mut ed: Editor) -> Option<str> {
+    let from: u64 = ed.cursor
+    let to: u64 = word_forward_at(ed.text, ed.cursor)
+    if to == from {
+        return .None
+    }
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_to_line_end(mut ed: Editor) -> Option<str> {
+    let end: u64 = line_end_at(ed.text, ed.cursor)
+    let to: u64 = if ed.cursor == end && end < ed.text.len() { end + 1u64 } else { end }
+    if to <= ed.cursor {
+        return .None
+    }
+    let from: u64 = ed.cursor
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+pub fn Editor.kill_to_line_start(mut ed: Editor) -> Option<str> {
+    let start: u64 = line_start_at(ed.text, ed.cursor)
+    let from: u64 = if ed.cursor == start && start > 0u64 { start - 1u64 } else { start }
+    if from >= ed.cursor {
+        return .None
+    }
+    let to: u64 = ed.cursor
+    let continuing: bool = ed.last_kill
+    let removed: str = Editor.delete_range(mut ed, from, to)
+    if removed.is_empty() {
+        return .None
+    }
+    record_kill(mut ed, from, to, removed.clone(), continuing)
+    .Some(removed)
+}
+
+/// Push a kill, merging with the ring head when the ranges touch. `anchor` is
+/// the collapsed position a kill leaves behind, in the text coordinates the
+/// next kill sees.
+priv fn record_kill(mut ed: Editor, from: u64, to: u64, text: str, continuing: bool) {
+    if continuing && !ed.kills.is_empty() {
+        if to == ed.kill_anchor {
+            let merged: str = "${text}${ed.kills[0]}"
+            replace_kill_head(mut ed, merged)
+            ed.kill_anchor = from
+            ed.last_kill = true
+            return
+        }
+        if from == ed.kill_anchor {
+            let merged: str = "${ed.kills[0]}${text}"
+            replace_kill_head(mut ed, merged)
+            ed.kill_anchor = from
+            ed.last_kill = true
+            return
+        }
+    }
+    Editor.push_kill(mut ed, text)
+    ed.kill_anchor = from
+    ed.last_kill = true
+}
+
+priv fn replace_kill_head(mut ed: Editor, move text: str) {
+    let next: Vec<str> = []
+    next.push(text)
+    for i in 1..ed.kills.len() {
+        next.push(ed.kills[i].clone())
+    }
+    ed.kills = next
+}
+
+// Movement. Words and lines follow fish's reader.
+
+pub fn Editor.move_left(mut ed: Editor) -> bool {
+    if ed.cursor == 0u64 {
+        return false
+    }
+    ed.cursor = std.text.prev_grapheme(ed.text, ed.cursor)
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.move_right(mut ed: Editor) -> bool {
+    if ed.cursor >= ed.text.len() {
+        return false
+    }
+    ed.cursor = std.text.next_grapheme(ed.text, ed.cursor)
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.move_word_left(mut ed: Editor) -> bool {
+    let at: u64 = word_backward_at(ed.text, ed.cursor)
+    if at == ed.cursor {
+        return false
+    }
+    ed.cursor = at
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.move_word_right(mut ed: Editor) -> bool {
+    let to: u64 = word_forward_at(ed.text, ed.cursor)
+    if to == ed.cursor {
+        return false
+    }
+    ed.cursor = to
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.move_line_start(mut ed: Editor) -> bool {
+    let at: u64 = line_start_at(ed.text, ed.cursor)
+    if at == ed.cursor {
+        return false
+    }
+    ed.cursor = at
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.move_line_end(mut ed: Editor) -> bool {
+    let at: u64 = line_end_at(ed.text, ed.cursor)
+    if at == ed.cursor {
+        return false
+    }
+    ed.cursor = at
+    settle(mut ed)
+    true
+}
+
+/// Up one line, keeping the grapheme column. Vertical moves remember their
+/// target column until another edit or move closes that run, as fish does.
+pub fn Editor.move_line_up(mut ed: Editor) -> bool {
+    let start: u64 = line_start_at(ed.text, ed.cursor)
+    if start == 0u64 {
+        return false
+    }
+    let goal: u64 = if ed.has_goal { ed.goal } else { Editor.column(ed) }
+    ed.goal = goal
+    ed.has_goal = true
+    ed.open = false
+    ed.yanked = false
+    ed.last_kill = false
+    let previous_end: u64 = start - 1u64
+    let previous_start: u64 = line_start_at(ed.text, previous_end)
+    ed.cursor = advance_to_column(ed.text, previous_start, goal)
+    true
+}
+
+pub fn Editor.move_line_down(mut ed: Editor) -> bool {
+    let end: u64 = line_end_at(ed.text, ed.cursor)
+    if end >= ed.text.len() {
+        return false
+    }
+    let goal: u64 = if ed.has_goal { ed.goal } else { Editor.column(ed) }
+    ed.goal = goal
+    ed.has_goal = true
+    ed.open = false
+    ed.yanked = false
+    ed.last_kill = false
+    ed.cursor = advance_to_column(ed.text, end + 1u64, goal)
+    true
+}
+
+// Undo and redo.
+
+pub fn Editor.undo(mut ed: Editor) -> bool {
+    if ed.undo.is_empty() {
+        return false
+    }
+    let i: u64 = ed.undo.len() - 1u64
+    let entry: Edit = ed.undo.get_cloned(i) ?? Edit { at: 0u64, removed: "", inserted: "" }
+    let _ = ed.undo.try_pop()
+    let old: str = ed.text.clone()
+    let from: u64 = entry.at
+    let to: u64 = from + entry.inserted.len()
+    ed.text = splice(old, from, to, entry.removed.clone())
+    ed.cursor = entry.at
+    ed.redo.push(entry)
+    settle(mut ed)
+    true
+}
+
+pub fn Editor.redo(mut ed: Editor) -> bool {
+    if ed.redo.is_empty() {
+        return false
+    }
+    let i: u64 = ed.redo.len() - 1u64
+    let entry: Edit = ed.redo.get_cloned(i) ?? Edit { at: 0u64, removed: "", inserted: "" }
+    let _ = ed.redo.try_pop()
+    let old: str = ed.text.clone()
+    let from: u64 = entry.at
+    let to: u64 = from + entry.removed.len()
+    ed.text = splice(old, from, to, entry.inserted.clone())
+    ed.cursor = entry.at
+    ed.undo.push(entry)
+    settle(mut ed)
+    true
+}
+
+// Yanking.
+
+pub fn Editor.yank(mut ed: Editor) -> Option<str> {
+    if ed.kills.is_empty() {
+        return .None
+    }
+    let text: str = ed.kills[0].clone()
+    let at: u64 = ed.cursor
+    Editor.insert(mut ed, text.clone())
+    ed.open = false
+    ed.yanked = true
+    ed.yank_at = at
+    ed.yank_len = text.len()
+    ed.kill_index = 0u64
+    .Some(text)
+}
+
+/// Replace the last yank with the next older kill, wrapping at the end.
+pub fn Editor.yank_pop(mut ed: Editor) -> Option<str> {
+    if !ed.yanked || ed.kills.is_empty() {
+        return .None
+    }
+    if ed.cursor != ed.yank_at + ed.yank_len || ed.yank_at + ed.yank_len > ed.text.len() {
+        return .None
+    }
+    let next: u64 = if ed.kill_index + 1u64 < ed.kills.len() { ed.kill_index + 1u64 } else { 0u64 }
+    if next == ed.kill_index {
+        return .None
+    }
+    let replacement: str = ed.kills[next].clone()
+    let old: str = ed.text.clone()
+    let removed: str = old[ed.yank_at..ed.yank_at + ed.yank_len].clone()
+    let from: u64 = ed.yank_at
+    let to: u64 = from + ed.yank_len
+    ed.text = splice(old, from, to, replacement.clone())
+    ed.undo.push(Edit { at: from, removed: removed, inserted: replacement.clone() })
+    ed.redo.clear()
+    ed.cursor = ed.yank_at + replacement.len()
+    ed.yank_len = replacement.len()
+    ed.kill_index = next
+    ed.open = false
+    ed.has_goal = false
+    ed.yanked = true
+    ed.last_kill = false
+    .Some(replacement)
+}
+
+// Helpers.
+
+/// Stop grouping and forget the transient yank/goal state.
+priv fn settle(mut ed: Editor) {
+    ed.open = false
+    ed.has_goal = false
+    ed.yanked = false
+    ed.last_kill = false
+}
+
+priv fn splice(text: str, from: u64, to: u64, add: str) -> str {
+    let head: str = text[0u64..from].clone()
+    let tail: str = text[to..text.len()].clone()
+    "${head}${add}${tail}"
+}
+
+priv fn is_grapheme_boundary(text: str, at: u64) -> bool {
+    if at == 0u64 || at >= text.len() {
+        return true
+    }
+    let start: u64 = std.text.prev_grapheme(text, at)
+    std.text.next_grapheme(text, start) == at
+}
+
+priv fn line_start_at(text: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0u64 {
+        if text.byte(i - 1u64) == '\n' {
+            return i
+        }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn line_end_at(text: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            return i
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+priv fn graphemes_between(text: str, from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    let count: u64 = 0u64
+    while i < to {
+        i = std.text.next_grapheme(text, i)
+        count += 1u64
+    }
+    count
+}
+
+/// The byte offset `goal` graphemes after `start`, clamped to the line end.
+priv fn advance_to_column(text: str, start: u64, goal: u64) -> u64 {
+    let end: u64 = line_end_at(text, start)
+    let i: u64 = start
+    let count: u64 = 0u64
+    while i < end && count < goal {
+        i = std.text.next_grapheme(text, i)
+        count += 1u64
+    }
+    if i > end { end } else { i }
+}
+
+/// Whether the grapheme at `at` is part of a word. Fish's reader uses `iswalnum`,
+/// so `_`, `-`, `.`, `/`, `?` and whitespace are separators.
+priv fn grapheme_is_word(text: str, at: u64) -> bool {
+    let decoded: std.text.Decoded = std.text.decode_char(text, at)
+    std.text.is_alphanumeric(decoded.c)
+}
+
+/// Fish's backward-word: skip separators, then the word before them.
+priv fn word_backward_at(text: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0u64 {
+        let previous: u64 = std.text.prev_grapheme(text, i)
+        if grapheme_is_word(text, previous) {
+            break
+        }
+        i = previous
+    }
+    while i > 0u64 {
+        let previous: u64 = std.text.prev_grapheme(text, i)
+        if !grapheme_is_word(text, previous) {
+            break
+        }
+        i = previous
+    }
+    i
+}
+
+/// Fish's forward-word: skip separators, then to the end of the next word.
+priv fn word_forward_at(text: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < text.len() && !grapheme_is_word(text, i) {
+        i = std.text.next_grapheme(text, i)
+    }
+    while i < text.len() && grapheme_is_word(text, i) {
+        i = std.text.next_grapheme(text, i)
+    }
+    i
+}
