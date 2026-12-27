@@ -42,6 +42,8 @@ pub struct Shell {
     pub argv: Vec<str>,
     /// Innermost-last stack of function/block local scopes.
     pub scopes: Vec<Map<str, Vec<str>>>,
+    /// Abbreviations in insertion order: `(name, expansion)`.
+    pub abbrs: Vec<(str, str)>,
     pub flow: Flow,
     pub flow_status: i32,
 }
@@ -56,6 +58,7 @@ pub fn Shell.new() -> Shell {
         functions: Map.new(),
         argv: [],
         scopes: [],
+        abbrs: [],
         flow: .Normal,
         flow_status: 0i32,
     }

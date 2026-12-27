@@ -1,0 +1,198 @@
+/// Behavior tests for `shell.helpers`. Expected strings were checked with
+/// `fish --no-config -c` in the same isolated environment the conformance
+/// oracle uses (empty HOME, TERM=dumb, NO_COLOR=1, LC_ALL=C.UTF-8).
+namespace shell.helpers_tests
+
+priv fn memfd_text(fd: i32) -> str needs { shell.job.JobSys } {
+    let _ = shell.job.seek_fd(fd, 0i64)
+    let bytes: Vec<u8> = shell.job.read_fd(fd)
+    let _ = shell.job.close_fd(fd)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Run a script with captured streams and optional stdin text:
+/// returns `(status, stdout, stderr)`.
+priv fn run_script_in(script: str, input: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    let in_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(in_fd) = in_made else { return (2i32, "", "") }
+    if !input.is_empty() {
+        let bytes: Vec<u8> = std.bytes.of_str(input.clone())
+        let _ = shell.job.write_fd(in_fd, bytes.view_of())
+    }
+    let _ = shell.job.seek_fd(in_fd, 0i64)
+    let out_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(out_fd) = out_made else { return (2i32, "", "") }
+    let err_made: Result<i32, i32> = shell.job.memfd()
+    let .Ok(err_fd) = err_made else { return (2i32, "", "") }
+    let parsed: lang.Parsed = lang.parse(script)
+    let sh: shell.Shell = shell.Shell.new()
+    let io: shell.Io = shell.Io { stdin: in_fd, stdout: out_fd, stderr: err_fd }
+    let status: i32 = shell.eval(mut sh, parsed.block, io)
+    let out: str = memfd_text(out_fd)
+    let err: str = memfd_text(err_fd)
+    let _ = shell.job.close_fd(in_fd)
+    (status, out, err)
+}
+
+priv fn run_script(script: str) -> (i32, str, str) needs { std.sys.Fs, std.sys.Env, shell.job.JobSys } {
+    run_script_in(script, "")
+}
+
+// ---------------------------------------------------------------------------
+// `_`, set_color and isatty
+
+test "_ joins its arguments with no separator or newline" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s1, out1, err1) = run_script("_ hello")
+        assert s1 == 0i32
+        assert out1 == "hello"
+        assert err1.is_empty()
+        let (_s2, out2, _err2) = run_script("_ a b")
+        assert out2 == "ab"
+        let (_s3, out3, _err3) = run_script("echo (_ hello)")
+        assert out3 == "hello\n"
+        let (_s4, out4, _err4) = run_script("_ --help")
+        assert out4 == "--help"
+    }
+}
+
+test "set_color --print names every color argument" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("set_color --print red")
+        assert out1 == "red\n"
+        let (_s2, out2, _e2) = run_script("set_color -p blue")
+        assert out2 == "blue\n"
+        let (_s3, out3, _e3) = run_script("set_color --print --bold red")
+        assert out3 == "red\n"
+        let (_s4, out4, _e4) = run_script("set_color --print")
+        assert out4 == "black\nblue\nbrblack\nbrblue\nbrcyan\nbrgreen\nbrmagenta\nbrred\nbrwhite\nbryellow\ncyan\ngreen\nmagenta\nred\nwhite\nyellow\nnormal\n"
+    }
+}
+
+test "isatty reports a non-terminal stdin as status 1" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, e1) = run_script_in("isatty; echo $$status", "")
+        assert out1 == "1\n"
+        assert e1.is_empty()
+        let (_s2, out2, e2) = run_script_in("isatty notanumber; echo $$status", "")
+        assert out2 == "2\n"
+        assert !e2.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fish key bindings, nextd and prevd
+
+test "fish_vi_key_bindings is a silent success when not interactive" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, err) = run_script("fish_vi_key_bindings; echo $$status")
+        assert out == "0\n"
+        assert err.is_empty()
+    }
+}
+
+test "nextd and prevd ring the bell and fail with an empty stack" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let expected: str = ""
+        std.text.push_scalar(mut expected, 7u32)
+        expected.push("1\n")
+        let (_s1, out1, _e1) = run_script("nextd; echo $$status")
+        assert out1 == expected.clone()
+        let (_s2, out2, _e2) = run_script("prevd; echo $$status")
+        assert out2 == expected.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fish_add_path
+
+test "fish_add_path records a directory without changing PATH" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-helpers-path")?
+        let sub: str = "${dir.path()}/p1"
+        try { std.sys.Fs.create_dir(sub.clone())? } catch { std.sys.IoError { .. } => () }
+        let (_s, out, err) = run_script("fish_add_path ${sub}; echo (count $$fish_user_paths); echo $$status")
+        assert out == "1\n0\n"
+        assert err.is_empty()
+        std.test.TempDir.close_quiet(move dir)
+    }
+}
+
+test "fish_add_path --path prepends to a list PATH" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("brash-helpers-path2")?
+        let sub: str = "${dir.path()}/p2"
+        try { std.sys.Fs.create_dir(sub.clone())? } catch { std.sys.IoError { .. } => () }
+        let (_s, out, err) = run_script("fish_add_path --path ${sub}; contains ${sub} $$PATH; echo $$status")
+        assert out == "0\n"
+        assert err.is_empty()
+        std.test.TempDir.close_quiet(move dir)
+    }
+}
+
+test "fish_add_path fails silently for a missing directory" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s, out, err) = run_script("fish_add_path /brash-no-such-dir; echo $$status")
+        assert out == "1\n"
+        assert err.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// startup variables
+
+test "fish startup variables exist with fish's shapes" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s1, out1, _e1) = run_script("echo (count $$history); set -q history; echo $$status")
+        assert out1 == "0\n0\n"
+        let (_s2, out2, _e2) = run_script("set -q fish_pid; echo $$status; echo (count $$fish_pid)")
+        assert out2 == "0\n1\n"
+        let (_s3, out3, _e3) = run_script("echo $$CMD_DURATION; echo (count $$CMD_DURATION)")
+        assert out3 == "0\n1\n"
+        let (_s4, out4, _e4) = run_script("echo \"greeting=[$$fish_greeting]\"")
+        assert out4 == "greeting=[]\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// history, dirs and abbr
+
+test "history prints nothing and succeeds with no entries" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, err) = run_script("history; echo $$status")
+        assert s == 0i32
+        assert out == "0\n"
+        assert err.is_empty()
+        let (_s2, out2, err2) = run_script("history --bogus; echo $$status")
+        assert out2 == "2\n"
+        assert !err2.is_empty()
+    }
+}
+
+test "dirs prints the working directory" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (s, out, err) = run_script("cd /; dirs")
+        assert s == 0i32
+        assert out == "/\n"
+        assert err.is_empty()
+        let (_s2, out2, _e2) = run_script("cd $$HOME; dirs")
+        assert out2 == "~\n"
+    }
+}
+
+test "abbr adds and shows abbreviations in fish's format" {
+    provide { std.sys.Host, shell.job.JobSys } {
+        let (_s0, out0, _e0) = run_script("abbr --show")
+        assert out0 == ""
+        let (_s1, out1, _e1) = run_script("abbr -a gco 'git checkout'; abbr --show")
+        assert out1 == "abbr -a -- gco 'git checkout'\n"
+        let (_s2, out2, _e2) = run_script("abbr -a a 'b c'; abbr -a q \"it's fine\"; abbr --show")
+        assert out2 == "abbr -a -- a 'b c'\nabbr -a -- q it\\'s\\ fine\n"
+        let (_s3, out3, _e3) = run_script("abbr -a gco 'git checkout'; abbr -q gco; echo $$status")
+        assert out3 == "0\n"
+        let (_s4, out4, _e4) = run_script("abbr -q nope; echo $$status")
+        assert out4 == "1\n"
+        let (_s5, out5, _e5) = run_script("abbr -a gco 'git checkout'; abbr -e gco; abbr --show")
+        assert out5 == ""
+    }
+}

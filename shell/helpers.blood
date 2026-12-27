@@ -1,0 +1,796 @@
+/// Fish helper commands and startup variables: `_`, `set_color`, `isatty`,
+/// `fish_add_path`, `fish_vi_key_bindings`, `edit_command_buffer`, `nextd`,
+/// `prevd`, `history`, `dirs` and `abbr`, plus the `fish_pid`, `history` and
+/// `CMD_DURATION` variables fish defines at startup. `SHLVL` arrives through
+/// the environment import. The minimal `history` and `abbr` versions here are
+/// replaced by their own cards later.
+///
+/// Expected strings were checked with `fish --no-config -c` in the same
+/// isolated environment the conformance oracle uses.
+namespace shell.helpers
+
+// ---------------------------------------------------------------------------
+// Startup variables
+
+/// Define the variables fish creates before the first command.
+pub fn init(mut sh: shell.Shell) needs { shell.job.JobSys } {
+    if !sh.vars.contains("fish_pid".clone()) {
+        let pid: str = "${shell.job.pid()}"
+        shell.Shell.set(mut sh, "fish_pid", [pid], .Some(.Global), .None)
+    }
+    if !sh.vars.contains("history".clone()) {
+        let none: Vec<str> = []
+        shell.Shell.set(mut sh, "history", none, .Some(.Global), .None)
+    }
+    if !sh.vars.contains("CMD_DURATION".clone()) {
+        shell.Shell.set(mut sh, "CMD_DURATION", ["0"], .Some(.Global), .None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table
+
+/// Run a helper command, or `.None` when the name is not one.
+pub fn run(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<i32> needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    if argv.is_empty() {
+        return .None
+    }
+    match argv[0].clone() {
+        "_" => .Some(fn_underscore(argv, io)),
+        "set_color" => .Some(fn_set_color(argv, io)),
+        "isatty" => .Some(fn_isatty(argv, io)),
+        "fish_add_path" => .Some(fn_fish_add_path(mut sh, argv, io)),
+        "fish_vi_key_bindings" => .Some(fn_key_bindings(argv, io)),
+        "edit_command_buffer" => .Some(fn_edit_command_buffer(argv, io)),
+        "nextd" => .Some(fn_bell(argv, io)),
+        "prevd" => .Some(fn_bell(argv, io)),
+        "history" => .Some(fn_history(mut sh, argv, io)),
+        "dirs" => .Some(fn_dirs(sh, argv, io)),
+        "abbr" => .Some(fn_abbr(mut sh, argv, io)),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `_`, set_color and isatty
+
+/// `_` is fish's translation placeholder: it concatenates its arguments and
+/// prints no newline.
+priv fn fn_underscore(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() < 2u64 {
+        return 0i32
+    }
+    shell.eval.write_stream(io.stdout, std.text.join(argv.slice(1u64, argv.len()), ""))
+    0i32
+}
+
+/// The names `set_color --print` lists when given no color argument.
+priv const COLOR_NAMES: str = "black\nblue\nbrblack\nbrblue\nbrcyan\nbrgreen\nbrmagenta\nbrred\nbrwhite\nbryellow\ncyan\ngreen\nmagenta\nred\nwhite\nyellow\nnormal\n"
+
+/// A foreground color number, or `.None` for an unknown name.
+priv fn color_code(name: str) -> Option<u32> {
+    match name {
+        "black" => .Some(30u32),
+        "blue" => .Some(34u32),
+        "brblack" => .Some(90u32),
+        "brblue" => .Some(94u32),
+        "brcyan" => .Some(96u32),
+        "brgreen" => .Some(92u32),
+        "brmagenta" => .Some(95u32),
+        "brred" => .Some(91u32),
+        "brwhite" => .Some(97u32),
+        "bryellow" => .Some(93u32),
+        "cyan" => .Some(36u32),
+        "green" => .Some(32u32),
+        "magenta" => .Some(35u32),
+        "red" => .Some(31u32),
+        "white" => .Some(37u32),
+        "yellow" => .Some(33u32),
+        "normal" => .Some(39u32),
+        "reset" => .Some(0u32),
+        _ => .None,
+    }
+}
+
+/// `set_color`: `--print`/`-p` echoes the color names; otherwise emit an ANSI
+/// sequence per argument. A dumb terminal has no colors.
+priv fn fn_set_color(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Env } {
+    let print: bool = false
+    let background: bool = false
+    let attrs: Vec<u32> = []
+    let words: Vec<str> = []
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            for k in at + 1u64..argv.len() {
+                words.push(argv[k].clone())
+            }
+            at = argv.len()
+            continue
+        }
+        if arg.starts_with("--") {
+            if arg == "--print" {
+                print = true
+            } else if arg == "--background" {
+                background = true
+            } else if arg == "--bold" {
+                attrs.push(1u32)
+            } else if arg == "--dim" {
+                attrs.push(2u32)
+            } else if arg == "--italics" {
+                attrs.push(3u32)
+            } else if arg == "--underline" {
+                attrs.push(4u32)
+            } else if arg == "--reverse" {
+                attrs.push(7u32)
+            } else {
+                shell.eval.write_stream(io.stderr, "set_color: ${arg}: unknown option\n")
+                return 2i32
+            }
+        } else if arg.len() > 1u64 && arg.starts_with("-") {
+            for k in 1..arg.len() {
+                match arg.byte(k) {
+                    'p' => print = true,
+                    'b' => background = true,
+                    'o' => attrs.push(1u32),
+                    'i' => attrs.push(3u32),
+                    'u' => attrs.push(4u32),
+                    'r' => attrs.push(7u32),
+                    _ => {
+                        shell.eval.write_stream(io.stderr, "set_color: ${arg}: unknown option\n")
+                        return 2i32
+                    }
+                }
+            }
+        } else {
+            words.push(arg.clone())
+        }
+        at += 1u64
+    }
+    if print {
+        if words.is_empty() {
+            shell.eval.write_stream(io.stdout, COLOR_NAMES)
+            return 0i32
+        }
+        for word in words {
+            shell.eval.write_stream(io.stdout, "${word}\n")
+        }
+        return 0i32
+    }
+    if words.is_empty() && attrs.is_empty() {
+        return 1i32
+    }
+    let term: Option<str> = std.sys.Env.var("TERM")
+    match term {
+        .Some(name) => if name == "dumb" { return 1i32 },
+        .None => return 1i32,
+    }
+    let out: str = ""
+    for code in attrs {
+        push_sequence(mut out, code)
+    }
+    for word in words {
+        let code: Option<u32> = color_code(word.clone())
+        let .Some(value) = code else {
+            shell.eval.write_stream(io.stderr, "set_color: Unknown color '${word}'\n")
+            return 2i32
+        }
+        let shifted: u32 = if background && value != 0u32 { value + 10u32 } else { value }
+        push_sequence(mut out, shifted)
+    }
+    shell.eval.write_stream(io.stdout, out)
+    0i32
+}
+
+priv fn push_sequence(mut out: str, code: u32) {
+    std.text.push_scalar(mut out, 27u32)
+    out.push("[")
+    std.text.push_u64(mut out, code.to_u64())
+    out.push("m")
+}
+
+/// `isatty [fd]`: whether that descriptor is a terminal. The descriptor
+/// defaults to standard input.
+priv fn fn_isatty(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let fd: i32 = 0i32
+    if argv.len() > 1u64 {
+        if argv.len() > 2u64 {
+            shell.eval.write_stream(io.stderr, "isatty: too many arguments\n")
+            return 2i32
+        }
+        let value: i64 = try {
+            std.num.parse_i64(argv[1].clone())?
+        } catch {
+            std.Malformed { .. } => {
+                shell.eval.write_stream(io.stderr, "isatty: Argument is not a number: '${argv[1]}'\n")
+                return 2i32
+            }
+            std.Overflow { .. } => {
+                shell.eval.write_stream(io.stderr, "isatty: Argument is not a number: '${argv[1]}'\n")
+                return 2i32
+            }
+        }
+        fd = value.to_i32()
+    }
+    if shell.job.isatty(fd) { 0i32 } else { 1i32 }
+}
+
+// ---------------------------------------------------------------------------
+// fish_add_path
+
+priv struct AddPathOpts {
+    prepend: bool,
+    append: bool,
+    global: bool,
+    universal: bool,
+    path: bool,
+    move_mode: bool,
+    verbose: bool,
+    dry: bool,
+    help: bool,
+    at: u64,
+}
+
+priv fn AddPathOpts.new() -> AddPathOpts {
+    AddPathOpts {
+        prepend: false,
+        append: false,
+        global: false,
+        universal: false,
+        path: false,
+        move_mode: false,
+        verbose: false,
+        dry: false,
+        help: false,
+        at: 1u64,
+    }
+}
+
+/// Parse flags. Returns false on an unknown option (already reported).
+priv fn parse_add_path(argv: Vec<str>, mut o: AddPathOpts, io: shell.Io) -> bool needs { shell.job.JobSys } {
+    while o.at < argv.len() {
+        let arg: str = argv[o.at].clone()
+        if arg == "--" {
+            o.at += 1u64
+            return true
+        }
+        if arg.starts_with("--") {
+            if arg == "--prepend" {
+                o.prepend = true
+            } else if arg == "--append" {
+                o.append = true
+            } else if arg == "--global" {
+                o.global = true
+            } else if arg == "--universal" {
+                o.universal = true
+            } else if arg == "--path" {
+                o.path = true
+            } else if arg == "--move" {
+                o.move_mode = true
+            } else if arg == "--verbose" {
+                o.verbose = true
+            } else if arg == "--dry-run" {
+                o.dry = true
+            } else if arg == "--help" {
+                o.help = true
+            } else {
+                shell.eval.write_stream(io.stderr, "fish_add_path: ${arg}: unknown option\n")
+                return false
+            }
+        } else if arg.len() > 1u64 && arg.starts_with("-") {
+            for k in 1..arg.len() {
+                match arg.byte(k) {
+                    'p' => o.prepend = true,
+                    'a' => o.append = true,
+                    'g' => o.global = true,
+                    'U' => o.universal = true,
+                    'P' => o.path = true,
+                    'm' => o.move_mode = true,
+                    'v' => o.verbose = true,
+                    'n' => o.dry = true,
+                    'h' => o.help = true,
+                    _ => {
+                        shell.eval.write_stream(io.stderr, "fish_add_path: ${arg}: unknown option\n")
+                        return false
+                    }
+                }
+            }
+        } else {
+            return true
+        }
+        o.at += 1u64
+    }
+    true
+}
+
+/// Add directories to `fish_user_paths` (or `PATH` with `--path`) the way fish
+/// does: skip missing directories, deduplicate, and only write when something
+/// changed. The default append target is universal.
+priv fn fn_fish_add_path(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
+    let opts: AddPathOpts = AddPathOpts.new()
+    if !parse_add_path(argv.clone(), mut opts, io) {
+        return 2i32
+    }
+    if opts.help {
+        return shell.builtins_text.unsupported(io, "fish_add_path --help")
+    }
+    let target: str = if opts.path { "PATH" } else { "fish_user_paths" }
+    if target == "PATH" {
+        opts.global = true
+        opts.universal = false
+    }
+    let cwd: str = shell.job.getcwd()
+    let existing: Vec<str> = shell.Shell.get(sh, target.clone())
+    let newpaths: Vec<str> = []
+    let indexes: Vec<u64> = []
+    for i in opts.at..argv.len() {
+        let path: str = normalize_abs(argv[i].clone(), cwd.clone())
+        if !is_dir(path.clone()) {
+            if opts.verbose {
+                shell.eval.write_stream(io.stdout, "Skipping non-existent path: ${path}\n")
+            }
+            continue
+        }
+        let found: Option<u64> = find_value(existing.clone(), path.clone())
+        match found {
+            .Some(idx) => {
+                if opts.move_mode && !newpaths.contains(path.clone()) {
+                    indexes.push(idx)
+                    newpaths.push(path.clone())
+                }
+            }
+            .None => {
+                if !newpaths.contains(path.clone()) {
+                    newpaths.push(path.clone())
+                }
+            }
+        }
+    }
+    let remaining: Vec<str> = if opts.move_mode && !indexes.is_empty() {
+        remove_indexes(existing, indexes.clone())
+    } else {
+        existing.clone()
+    }
+    let next: Vec<str> = []
+    let prepend: bool = !opts.append
+    if prepend {
+        for p in newpaths.clone() {
+            next.push(p.clone())
+        }
+    }
+    for v in remaining {
+        next.push(v.clone())
+    }
+    if !prepend {
+        for p in newpaths.clone() {
+            next.push(p.clone())
+        }
+    }
+    if newpaths.is_empty() && indexes.is_empty() {
+        return 1i32
+    }
+    if opts.verbose || opts.dry {
+        let words: Vec<str> = []
+        for p in next.clone() {
+            words.push(escape_word(p))
+        }
+        let flag: str = if opts.path {
+            "-g"
+        } else if opts.universal {
+            "-U"
+        } else if opts.global {
+            "-g"
+        } else {
+            "-U"
+        }
+        shell.eval.write_stream(io.stdout, "set ${flag} ${target} ${std.text.join(words, " ")}\n")
+    }
+    if !opts.dry {
+        let scope: Option<shell.Scope> = if opts.universal {
+            .Some(.Universal)
+        } else if opts.global {
+            .Some(.Global)
+        } else {
+            .None
+        }
+        shell.Shell.set(mut sh, target, next, scope, .None)
+    }
+    0i32
+}
+
+priv fn find_value(values: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    stat.kind is .Dir
+}
+
+/// A lexically absolute path: `realpath -s` semantics, no symlink resolution.
+priv fn normalize_abs(path: str, cwd: str) -> str {
+    if path.is_empty() {
+        return cwd.clone()
+    }
+    let full: str = if path.starts_with("/") {
+        path.clone()
+    } else if cwd.is_empty() {
+        path.clone()
+    } else {
+        "${cwd}/${path}"
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= full.len() {
+        if i == full.len() || full.byte(i) == 47u8 {
+            if i > start {
+                let comp: str = full[start..i].clone()
+                if comp == ".." {
+                    if !parts.is_empty() {
+                        parts = parts.slice(0u64, parts.len() - 1u64)
+                    }
+                } else if comp != "." {
+                    parts.push(comp)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.is_empty() {
+        return "/"
+    }
+    let out: str = ""
+    for part in parts {
+        out.push("/")
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn remove_indexes(values: Vec<str>, indexes: Vec<u64>) -> Vec<str> {
+    let dropped: Vec<bool> = []
+    for i in 0..values.len() {
+        let skip: bool = indexes.contains(i)
+        dropped.push(skip)
+    }
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        if !dropped[i] {
+            out.push(values[i].clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Key bindings, the editor and the directory stack
+
+/// `fish_vi_key_bindings`: a no-op until the interactive editor exists.
+priv fn fn_key_bindings(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let _ = argv
+    let _ = io
+    0i32
+}
+
+/// `edit_command_buffer`: fish's no-editor message when neither `VISUAL` nor
+/// `EDITOR` is set; the interactive editor itself is not built yet.
+priv fn fn_edit_command_buffer(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Env } {
+    let _ = argv
+    let visual: Option<str> = std.sys.Env.var("VISUAL")
+    let editor: Option<str> = std.sys.Env.var("EDITOR")
+    if visual.is_none() && editor.is_none() {
+        let message: str = "\nExternal editor requested but $$VISUAL or $$EDITOR not set.\nPlease set VISUAL or EDITOR to your preferred editor.\n"
+        shell.eval.write_stream(io.stdout, message)
+        return 1i32
+    }
+    shell.builtins_text.unsupported(io, "edit_command_buffer")
+}
+
+/// `nextd`/`prevd` with only the current directory in the stack: fish rings
+/// the bell and fails.
+priv fn fn_bell(argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let _ = argv
+    let out: str = ""
+    std.text.push_scalar(mut out, 7u32)
+    shell.eval.write_stream(io.stdout, out)
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// history, dirs and abbr
+
+/// The minimal `history` builtin: print the entries in `$history` (none yet)
+/// and support `--clear`. The history card replaces this.
+priv fn fn_history(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    let clear: bool = false
+    let at: u64 = 1u64
+    while at < argv.len() {
+        let arg: str = argv[at].clone()
+        if arg == "--" {
+            at += 1u64
+            break
+        }
+        if arg.starts_with("--") {
+            if arg == "--clear" {
+                clear = true
+            } else {
+                shell.eval.write_stream(io.stderr, "history: ${arg}: unknown option\n")
+                return 2i32
+            }
+        } else if arg.len() > 1u64 && arg.starts_with("-") {
+            for k in 1..arg.len() {
+                if arg.byte(k) == 'c' {
+                    clear = true
+                } else {
+                    shell.eval.write_stream(io.stderr, "history: ${arg}: unknown option\n")
+                    return 2i32
+                }
+            }
+        } else {
+            break
+        }
+        at += 1u64
+    }
+    if at < argv.len() {
+        shell.eval.write_stream(io.stderr, "history: unexpected argument '${argv[at]}'\n")
+        return 2i32
+    }
+    if clear {
+        let none: Vec<str> = []
+        shell.Shell.set(mut sh, "history", none, .Some(.Global), .None)
+        return 0i32
+    }
+    let entries: Vec<str> = shell.Shell.get(sh, "history")
+    for entry in entries {
+        shell.eval.write_stream(io.stdout, "${entry}\n")
+    }
+    0i32
+}
+
+/// `dirs`: the directory stack, which is only the current directory until
+/// `pushd` exists.
+priv fn fn_dirs(sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() > 1u64 {
+        return shell.builtins_text.unsupported(io, "dirs ${argv[1]}")
+    }
+    let cwd: str = shell.job.getcwd()
+    let dir: str = if cwd.is_empty() {
+        first_value(sh, "PWD")
+    } else {
+        cwd
+    }
+    shell.eval.write_stream(io.stdout, "${abbreviate_home(sh, dir)}\n")
+    0i32
+}
+
+priv fn first_value(sh: shell.Shell, name: str) -> str {
+    let values: Vec<str> = shell.Shell.get(sh, name)
+    if values.is_empty() {
+        return ""
+    }
+    values[0].clone()
+}
+
+/// Fish prints `~` for the home directory in `dirs` output.
+priv fn abbreviate_home(sh: shell.Shell, path: str) -> str {
+    let home: str = first_value(sh, "HOME")
+    if home.is_empty() {
+        return path.clone()
+    }
+    if path == home {
+        return "~"
+    }
+    if path.starts_with("${home}/") {
+        return "~${path[home.len()..path.len()].clone()}"
+    }
+    path.clone()
+}
+
+priv struct AbbrOpts {
+    add: bool,
+    show: bool,
+    query: bool,
+    erase: bool,
+    at: u64,
+}
+
+priv fn AbbrOpts.new() -> AbbrOpts {
+    AbbrOpts { add: false, show: false, query: false, erase: false, at: 1u64 }
+}
+
+priv fn parse_abbr(argv: Vec<str>, mut o: AbbrOpts, io: shell.Io) -> bool needs { shell.job.JobSys } {
+    while o.at < argv.len() {
+        let arg: str = argv[o.at].clone()
+        if arg == "--" {
+            o.at += 1u64
+            return true
+        }
+        if arg.starts_with("--") {
+            if arg == "--add" {
+                o.add = true
+            } else if arg == "--show" {
+                o.show = true
+            } else if arg == "--query" {
+                o.query = true
+            } else if arg == "--erase" {
+                o.erase = true
+            } else {
+                shell.eval.write_stream(io.stderr, "abbr: ${arg}: unknown option\n")
+                return false
+            }
+        } else if arg.len() > 1u64 && arg.starts_with("-") {
+            for k in 1..arg.len() {
+                match arg.byte(k) {
+                    'a' => o.add = true,
+                    's' => o.show = true,
+                    'q' => o.query = true,
+                    'e' => o.erase = true,
+                    _ => {
+                        shell.eval.write_stream(io.stderr, "abbr: ${arg}: unknown option\n")
+                        return false
+                    }
+                }
+            }
+        } else {
+            return true
+        }
+        o.at += 1u64
+    }
+    true
+}
+
+/// The minimal `abbr` builtin: add, show, query and erase, in memory only.
+/// The abbr card replaces this with expansion and persistence.
+priv fn fn_abbr(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> i32 needs { shell.job.JobSys } {
+    if argv.len() == 1u64 {
+        return 0i32
+    }
+    let opts: AbbrOpts = AbbrOpts.new()
+    if !parse_abbr(argv.clone(), mut opts, io) {
+        return 2i32
+    }
+    if opts.add {
+        if opts.at + 1u64 >= argv.len() {
+            shell.eval.write_stream(io.stderr, "abbr: add requires a name and an expansion\n")
+            return 2i32
+        }
+        let name: str = argv[opts.at].clone()
+        let expansion: str = argv[opts.at + 1u64].clone()
+        set_abbr(mut sh, name, expansion)
+        return 0i32
+    }
+    if opts.show {
+        for i in 0..sh.abbrs.len() {
+            let name: str = sh.abbrs[i].0.clone()
+            let expansion: str = sh.abbrs[i].1.clone()
+            shell.eval.write_stream(io.stdout, "abbr -a -- ${escape_word(name)} ${escape_word(expansion)}\n")
+        }
+        return 0i32
+    }
+    if opts.query {
+        let all: bool = true
+        for i in opts.at..argv.len() {
+            if !has_abbr(sh, argv[i].clone()) {
+                all = false
+            }
+        }
+        return if all { 0i32 } else { 1i32 }
+    }
+    if opts.erase {
+        for i in opts.at..argv.len() {
+            erase_abbr(mut sh, argv[i].clone())
+        }
+        return 0i32
+    }
+    let _ = io
+    0i32
+}
+
+priv fn set_abbr(mut sh: shell.Shell, name: str, expansion: str) {
+    for i in 0..sh.abbrs.len() {
+        if sh.abbrs[i].0 == name {
+            sh.abbrs[i] = (name.clone(), expansion.clone())
+            return
+        }
+    }
+    sh.abbrs.push((name.clone(), expansion.clone()))
+}
+
+priv fn has_abbr(sh: shell.Shell, name: str) -> bool {
+    for i in 0..sh.abbrs.len() {
+        if sh.abbrs[i].0 == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn erase_abbr(mut sh: shell.Shell, name: str) {
+    let kept: Vec<(str, str)> = []
+    for i in 0..sh.abbrs.len() {
+        if sh.abbrs[i].0 != name {
+            kept.push((sh.abbrs[i].0.clone(), sh.abbrs[i].1.clone()))
+        }
+    }
+    sh.abbrs = kept
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers
+
+/// Fish's `string escape` shape: bare when safe, single-quoted when only
+/// quoting is needed, backslash-escaped when the text has a quote, a backslash
+/// or a control byte.
+priv fn escape_word(text: str) -> str {
+    if text.is_empty() {
+        return "''"
+    }
+    let needs: bool = false
+    let quotable: bool = true
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 39u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            quotable = false
+        }
+        if shell_word_special(b) {
+            needs = true
+        }
+    }
+    if !needs {
+        return text.clone()
+    }
+    if quotable {
+        return "'${text}'"
+    }
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if shell_word_special(b) {
+            out.push("\\")
+        }
+        std.text.push_scalar(mut out, b.to_u32())
+    }
+    out
+}
+
+priv fn shell_word_special(b: u8) -> bool {
+    match b {
+        9u8 => true,
+        10u8 => true,
+        32u8 => true,
+        '"' => true,
+        '#' => true,
+        '$' => true,
+        '&' => true,
+        '\'' => true,
+        '(' => true,
+        ')' => true,
+        '*' => true,
+        ';' => true,
+        '<' => true,
+        '>' => true,
+        '?' => true,
+        '[' => true,
+        '\\' => true,
+        ']' => true,
+        '^' => true,
+        '{' => true,
+        '|' => true,
+        '}' => true,
+        '~' => true,
+        '!' => true,
+        _ => false,
+    }
+}

@@ -15,6 +15,7 @@ namespace shell.eval
 /// become exported globals on the first call, the way fish imports them.
 pub fn eval(mut sh: shell.Shell, block: lang.Block, io: shell.Io) -> i32 needs { shell.job.JobSys, std.sys.Fs, std.sys.Env } {
     import_env(mut sh)
+    shell.helpers.init(mut sh)
     run_block(mut sh, block, io)
 }
 
@@ -28,7 +29,10 @@ pub fn run_builtin(mut sh: shell.Shell, argv: Vec<str>, io: shell.Io) -> Option<
     if shell.builtins_core.run(mut sh, argv.clone(), io) is .Some(code) {
         return .Some(code)
     }
-    shell.builtins_text.run(argv, io)
+    if shell.builtins_text.run(argv.clone(), io) is .Some(code) {
+        return .Some(code)
+    }
+    shell.helpers.run(mut sh, argv, io)
 }
 
 /// The text builtins (`string`, `math`, `path`), or `.None`.
@@ -522,9 +526,11 @@ priv fn build_env(sh: shell.Shell, assigns: Vec<(str, str)>) -> Vec<str> needs {
     }
     for name in sh.exported.items_view() {
         let values: Vec<str> = shell.Shell.get(sh, name.clone())
-        if !values.is_empty() {
-            map.insert(name.clone(), std.text.join(values.clone(), " "))
+        if values.is_empty() {
+            continue
         }
+        let sep: str = if name == "PATH" || name.ends_with("PATH") { ":" } else { " " }
+        map.insert(name.clone(), std.text.join(values.clone(), sep))
     }
     for pair in assigns {
         map.insert(pair.0.clone(), pair.1.clone())
